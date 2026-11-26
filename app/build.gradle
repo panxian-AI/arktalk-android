@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.arktalk.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.arktalk.app"
+        minSdk 24
+        targetSdk 35
+        versionCode 1
+        versionName "0.5.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packagingOptions {
+        resources.excludes += ['META-INF/INDEX.LIST', 'META-INF/io.netty.versions.properties']
+    }
+}
+
+dependencies {
+    implementation 'org.java-websocket:Java-WebSocket:1.5.7'
+    implementation 'org.nanohttpd:nanohttpd-websocket:2.3.1'
+    // 编译期用无受检异常的 org.json（运行时 Android 框架实现优先，行为一致）
+    implementation 'org.json:json:20240303'
+}
