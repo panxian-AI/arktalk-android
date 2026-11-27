@@ -251,6 +251,7 @@ async function openChat(key) {
   activeChat = { key, type: isGroup ? 'group' : 'private', id: key.slice(1), name: meta.name, avatar: meta.avatar };
   $('chat-empty').hidden = true;
   $('chat-pane').hidden = false;
+  document.body.classList.add('mobile-chat'); // 手机端：进入会话后聊天区占满整屏
   $('chat-name').textContent = meta.name;
   $('chat-avatar').src = meta.avatar;
   if (isGroup) {
@@ -268,8 +269,17 @@ async function openChat(key) {
   chats.forEach((c) => { if (c.chatKey === key) c.unread = 0; });
   renderList();
   send({ type: 'history', chatKey: key, limit: 50 });
-  $('input').focus();
+  // 触屏设备不自动弹软键盘（点输入框再弹）
+  if (!window.matchMedia('(pointer: coarse)').matches) $('input').focus();
 }
+// 手机端返回列表（桌面端该按钮不显示）
+function exitChatToMobileList() {
+  document.body.classList.remove('mobile-chat');
+  activeChat = null;
+  $('chat-pane').hidden = true;
+  $('chat-empty').hidden = false;
+}
+$('btn-back').addEventListener('click', exitChatToMobileList);
 function memberName(gid, uid) {
   const list = groupMembers.get(gid) ?? groupMemberList(gid);
   const m = list.find((x) => String(x.user_id) === String(uid));

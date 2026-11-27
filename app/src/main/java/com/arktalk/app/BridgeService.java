@@ -38,14 +38,18 @@ public class BridgeService extends Service {
         bridge = new Bridge(this, dataDir, 3020, 3021, (msg, level) ->
                 android.util.Log.println(level.equals("warn") ? android.util.Log.WARN : android.util.Log.INFO, "ArkTalk", msg));
         bridgeThread = new Thread(() -> {
-            try {
-                bridge.start();
-            } catch (Exception e) {
-                android.util.Log.e("ArkTalk", "桥启动失败：" + e.getMessage());
-                // 端口被占/异常时退避重启一次
-                try { Thread.sleep(2000); } catch (InterruptedException ignore) { }
-                bridge = null;
+            // 启动失败（端口被占等）自动退避重试 5 次，别一次失败就永远起不来
+            for (int attempt = 1; attempt <= 5; attempt++) {
+                try {
+                    bridge.start();
+                    android.util.Log.i("ArkTalk", "桥已启动（第 " + attempt + " 次尝试）");
+                    return;
+                } catch (Exception e) {
+                    android.util.Log.e("ArkTalk", "桥启动失败（第 " + attempt + " 次）：" + e.getMessage());
+                    try { Thread.sleep(2000L * attempt); } catch (InterruptedException ignore) { return; }
+                }
             }
+            bridge = null;
         }, "arktalk-bridge");
         bridgeThread.start();
     }

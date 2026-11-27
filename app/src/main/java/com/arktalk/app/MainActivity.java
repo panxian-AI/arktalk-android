@@ -12,6 +12,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
+import android.webkit.WebResourceError;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -19,8 +20,10 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 public class MainActivity extends Activity {
+    private static final String URL_BASE = "http://127.0.0.1:3020";
     private WebView web;
     private android.webkit.ValueCallback<Uri[]> fileCallback;
+    private int errorRetries = 0;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -46,6 +49,18 @@ public class MainActivity extends Activity {
                 try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignore) { }
                 return true;
             }
+            @Override public void onPageFinished(WebView v, String url) { errorRetries = 0; }
+            @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                // 桥没起来时（冷启动竞态/服务被杀后重启）自动等待并重载，最多 20 次
+                if (!"127.0.0.1".equals(r.getUrl().getHost()) || errorRetries >= 20) return;
+                errorRetries++;
+                new Thread(() -> {
+                    while (!bridgeReady()) {
+                        try { Thread.sleep(500); } catch (InterruptedException ignore) { return; }
+                    }
+                    runOnUiThread(() -> { if (web != null) web.loadUrl(URL_BASE); });
+                }, "arktalk-wait").start();
+            }
         });
         web.setWebChromeClient(new WebChromeClient() {
             // 语音消息需要麦克风：WebView 授权（应用层运行时权限见下方）
@@ -69,9 +84,30 @@ public class MainActivity extends Activity {
             }
         });
         setContentView(web);
-        web.loadUrl("http://127.0.0.1:3020");
+        // 冷启动竞态：服务里桥还在另一线程启动，先等 /api/config 可达再加载，避免 ERR_CONNECTION_REFUSED 卡死
+        new Thread(() -> {
+            for (int i = 0; i < 100 && !bridgeReady(); i++) {
+                try { Thread.sleep(300); } catch (InterruptedException ignore) { return; }
+            }
+            runOnUiThread(() -> { if (web != null) web.loadUrl(URL_BASE); });
+        }, "arktalk-first-load").start();
         // 麦克风运行时权限（语音消息用）
         requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 7);
+    }
+
+    /** 探测本机桥是否就绪（必须在工作线程调用）。 */
+    private static boolean bridgeReady() {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:3020/api/config").openConnection();
+            c.setConnectTimeout(500);
+            c.setReadTimeout(500);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
