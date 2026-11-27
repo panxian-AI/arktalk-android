@@ -147,4 +147,15 @@ public class LocalStore {
             return null;
         }
     }
+
+    /** 按 message_id 找某会话里的记录（撤回等场景用）。找不到返回 null。 */
+    public JSONObject findById(String chatKey, String messageId) {
+        if (messageId == null || messageId.isEmpty()) return null;
+        JSONArray all = read(chatKey, Integer.MAX_VALUE);
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject r = all.optJSONObject(i);
+            if (r != null && messageId.equals(r.optString("message_id", ""))) return r;
+        }
+        return null;
+    }
 }

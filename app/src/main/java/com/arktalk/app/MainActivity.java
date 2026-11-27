@@ -23,16 +23,27 @@ public class MainActivity extends Activity {
     private static final String URL_BASE = "http://127.0.0.1:3020";
     private WebView web;
     private android.webkit.ValueCallback<Uri[]> fileCallback;
+    private PermissionRequest pendingWebPerm; // 麦克风运行时权限授权完成前挂起的 WebView 授权请求
+    /** 选文件启动器：桥通过它发起系统选择器（必须由 Activity startActivityForResult 发起才有回传）。 */
+    private final com.arktalk.bridge.Bridge.PickStarter pickStarter = (i) -> {
+        try { startActivityForResult(i, 43); return true; } catch (Throwable e) { return false; }
+    };
     private int errorRetries = 0;
+    /** 从通知点进来时要直接打开的会话（0 表示不跳转），页面加载完执行一次。 */
+    private long pendingChatId = 0;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         installCrashLogger();
+        handleIntent(getIntent());
+        Notifier.ensureChannel(this);
 
         // 前台服务：桥 + P2P 内核持续运行（关界面不断线）
         Intent svc = new Intent(this, BridgeService.class);
         startForegroundService(svc);
+        // 授权过一次之后，DNS 修复隧道自动续上（广电卡等拦截境外 DNS 的运营商需要）
+        DnsTunnel.ensureStarted(this);
 
         // 沉浸式全屏：隐藏系统状态栏（下滑临时呼出，松手自动收回）
         hideSystemBars();
@@ -48,12 +59,30 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
+                // 页面里的 native 动作（如「开启 DNS 修复」）走自定义 scheme，交给原生处理
+                if ("arktalk".equals(u.getScheme())) { handleNative(u); return true; }
                 // 只允许本机桥地址，外部链接交给系统浏览器
                 if ("127.0.0.1".equals(u.getHost())) return false;
                 try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignore) { }
                 return true;
             }
-            @Override public void onPageFinished(WebView v, String url) { errorRetries = 0; }
+            @Override public void onPageFinished(WebView v, String url) {
+                errorRetries = 0;
+                // 告诉页面「这里有原生能力」，前端据此显示 DNS 修复入口
+                try { v.evaluateJavascript("window.arkNative=true;", null); } catch (Throwable ignore) { }
+                // 页面能加载说明桥已就绪：确保选文件启动器已注册（覆盖桥比界面晚就绪的窗口期）
+                com.arktalk.bridge.Bridge b2 = BridgeService.bridge();
+                if (b2 != null) b2.pickStarter = pickStarter;
+                // 从通知点进来：等页面把联系人和会话渲染出来后再跳（延迟 600ms 更稳）
+                if (pendingChatId > 0) {
+                    final long cid = pendingChatId;
+                    pendingChatId = 0;
+                    v.postDelayed(() -> {
+                        try { v.evaluateJavascript("window.arkOpenChat && window.arkOpenChat(" + cid + ")", null); }
+                        catch (Throwable ignore) { }
+                    }, 600);
+                }
+            }
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
                 // 桥没起来时（冷启动竞态/服务被杀后重启）自动等待并重载，最多 20 次
                 if (!"127.0.0.1".equals(r.getUrl().getHost()) || errorRetries >= 20) return;
@@ -65,11 +94,39 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> { if (web != null) web.loadUrl(URL_BASE); });
                 }, "arktalk-wait").start();
             }
+            // WebView 的渲染进程挂了（内核 OOM、显卡驱动、系统回收）会整块白屏，
+            // 且这个 WebView 实例已经废了。返回 true 表示我们自己处理：重建界面。
+            @Override public boolean onRenderProcessGone(WebView v, android.webkit.RenderProcessGoneDetail detail) {
+                try {
+                    java.io.File f = new java.io.File(getFilesDir(), "crash.log");
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(f, f.length() < 64 * 1024);
+                    out.write((new java.util.Date() + " [webview]\n渲染进程退出 didCrash="
+                            + (detail != null && detail.didCrash()) + "\n\n").getBytes("UTF-8"));
+                    out.close();
+                } catch (Throwable ignore) { }
+                // 桥（前台服务）还在跑，重建界面即可接着用，聊天记录不会丢
+                try { v.destroy(); } catch (Throwable ignore) { }
+                runOnUiThread(() -> { try { recreate(); } catch (Throwable ignore) { } });
+                return true;
+            }
         });
         web.setWebChromeClient(new WebChromeClient() {
-            // 语音消息需要麦克风：WebView 授权（应用层运行时权限见下方）
+            // 语音消息需要麦克风：WebView 授权 + 应用层运行时权限缺一不可。
+            // 只 grant WebView 权限而应用层没授权时，getUserMedia 会报"Could not start audio source"。
             @Override public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(() -> request.grant(request.getResources()));
+                runOnUiThread(() -> {
+                    boolean needMic = false;
+                    for (String r : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) needMic = true;
+                    }
+                    if (needMic && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        pendingWebPerm = request; // 先向系统要应用层权限，授权后再回 WebView
+                        requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 9);
+                        return;
+                    }
+                    request.grant(request.getResources());
+                });
             }
             // 📎 发文件：系统文件选择器
             @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback, FileChooserParams params) {
@@ -126,6 +183,26 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 页面里点「开启 DNS 修复」：先要 VPN 授权，再起隧道服务。 */
+    private void handleNative(Uri u) {
+        if (!"dns-fix".equals(u.getHost())) return;
+        try {
+            Intent prep = android.net.VpnService.prepare(this);
+            if (prep != null) {
+                startActivityForResult(prep, 21);
+            } else {
+                startService(new Intent(this, DnsTunnel.class));
+                toast("DNS 修复已开启");
+            }
+        } catch (Throwable e) {
+            toast("开启失败：" + e.getMessage());
+        }
+    }
+
+    private void toast(String s) {
+        android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show();
+    }
+
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == 42 && fileCallback != null) {
             Uri[] out = null;
@@ -134,13 +211,35 @@ public class MainActivity extends Activity {
             }
             fileCallback.onReceiveValue(out);
             fileCallback = null;
+        } else if (requestCode == 43) {
+            // 原生选文件（页面 rpc pick-file 发起）：结果直接交给桥发送，页面状态无关紧要
+            boolean ok = resultCode == RESULT_OK && data != null && data.getData() != null;
+            com.arktalk.bridge.Bridge b = BridgeService.bridge();
+            if (b != null) b.onPickResult(ok, ok ? data.getData() : null);
+        } else if (requestCode == 21) {
+            if (resultCode == RESULT_OK) {
+                try { startService(new Intent(this, DnsTunnel.class)); } catch (Throwable ignore) { }
+                toast("DNS 修复已开启");
+            } else {
+                toast("已取消 VPN 授权，DNS 修复未开启");
+            }
         } else {
             super.onActivityResult(requestCode, resultCode, data);
         }
     }
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        // 授权结果由 WebView 的 onPermissionRequest 分发即可，这里不用处理
+        // 麦克风授权完成：把挂起的 WebView 授权请求补上（语音/录音从此可用）
+        if (requestCode == 9 && pendingWebPerm != null) {
+            PermissionRequest req = pendingWebPerm;
+            pendingWebPerm = null;
+            if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                try { req.grant(req.getResources()); } catch (Throwable ignore) { }
+            } else {
+                try { req.deny(); } catch (Throwable ignore) { }
+            }
+            return;
+        }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
     }
 
@@ -154,6 +253,7 @@ public class MainActivity extends Activity {
     /** 崩溃兜底：把未捕获异常写进私有目录 crash.log（下次在「我的账号」诊断面板里能看到）。 */
     private void installCrashLogger() {
         final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        final Thread main = android.os.Looper.getMainLooper().getThread();
         Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
             try {
                 java.io.StringWriter sw = new java.io.StringWriter();
@@ -163,7 +263,12 @@ public class MainActivity extends Activity {
                 out.write((new java.util.Date() + " [" + t.getName() + "]\n" + sw + "\n\n").getBytes("UTF-8"));
                 out.close();
             } catch (Throwable ignore) { /* 记录失败也不能再抛 */ }
-            if (prev != null) prev.uncaughtException(t, e);
+            // 只有主线程崩溃才交给系统结束进程（那是真正的 UI 崩溃）。
+            // 后台线程（WebSocket 读线程、定时器）出错时只记录、让该线程退出，
+            // 连接层会自己重连——绝不能因为一条消息解析失败就把整个 App 杀掉。
+            if (t == main) {
+                if (prev != null) prev.uncaughtException(t, e);
+            }
         });
     }
 
@@ -183,7 +288,43 @@ public class MainActivity extends Activity {
         if (hasFocus) hideSystemBars(); // 弹软键盘/权限框后系统栏会回来，拿回焦点时重新隐藏
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        // 回到界面：不再弹通知，并清掉已经弹出的消息通知
+        Notifier.setForeground(true);
+        Notifier.clearAll(this);
+        // 桥已就绪就注册选文件启动器（页面点 📎 走这里发起系统选择器才有回传）
+        com.arktalk.bridge.Bridge b = BridgeService.bridge();
+        if (b != null) b.pickStarter = pickStarter;
+    }
+
+    /** 点通知进来（App 已在运行时走这里）：直接切到那个会话。 */
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+        if (web != null && pendingChatId > 0) {
+            final long cid = pendingChatId;
+            pendingChatId = 0;
+            try { web.evaluateJavascript("window.arkOpenChat && window.arkOpenChat(" + cid + ")", null); } catch (Throwable ignore) { }
+        }
+    }
+
+    private void handleIntent(Intent it) {
+        if (it == null) return;
+        long cid = it.getLongExtra("chatId", 0L);
+        if (cid > 0) pendingChatId = cid;
+    }
+
+    @Override protected void onPause() {
+        // 退到后台（或锁屏）：之后收到的消息才弹通知
+        Notifier.setForeground(false);
+        super.onPause();
+    }
+
     @Override protected void onDestroy() {
+        com.arktalk.bridge.Bridge b = BridgeService.bridge();
+        if (b != null && b.pickStarter == pickStarter) b.pickStarter = null;
         if (web != null) {
             ((ViewGroup) web.getParent()).removeView(web);
             web.destroy();

@@ -10,6 +10,7 @@
 package com.arktalk.bridge;
 
 import android.content.Context;
+import android.content.Intent;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -44,8 +45,8 @@ public class Bridge extends NanoWSD {
         void log(String msg, String level);
     }
 
-    private static final int CHUNK = 512 * 1024;
-    private static final int WINDOW = 6;
+    private static final int CHUNK = 1024 * 1024;   // 1MB 分块（base64 后 1.33MB/帧，实测可承受）
+    private static final int WINDOW = 10;           // 并发窗口 10 路（隧道 RTT 高，靠并行喂满带宽）
 
     private final Context ctx;
     private final File dataDir;
@@ -64,12 +65,28 @@ public class Bridge extends NanoWSD {
 
     private PeerLink link;
     private Process op2pProc;                  // OpenP2P 穿透进程（填了令牌才拉起）
+    private final Object relayLock = new Object(); // 重建隧道串行化，避免并发拉起两个实例
     private final java.util.ArrayDeque<String> op2pLog = new java.util.ArrayDeque<>(); // 最近输出（诊断用）
     private volatile String op2pStatus = "未启用";   // 给人看的一句话状态
     private final Set<NanoWSD.WebSocket> uiSockets = new HashSet<>();
     private final Map<String, Integer> unread = new ConcurrentHashMap<>();
+    // 已读回执：readMarks = 对方读到哪一刻（落盘）；readPending = 对方离线时挂起的回执
+    private final Map<String, Long> readMarks = new ConcurrentHashMap<>();
+    private final Map<String, Long> readSent = new ConcurrentHashMap<>();
+    private final Map<String, Long> readPending = new ConcurrentHashMap<>();
+    // 撤回标记（chatKey -> 已撤回的消息 id 集合），不动消息文件
+    private final Map<String, Set<String>> recalled = new ConcurrentHashMap<>();
+    // 已下载登记：fileId -> {where, path, size, time}，回答"下没下过"（落盘持久）
+    private final Map<String, JSONObject> downloadsDone = new ConcurrentHashMap<>();
     private final Map<String, JSONObject> outFiles = new ConcurrentHashMap<>(); // fileId -> {name,size}
     private final Map<String, DownloadJob> downloads = new ConcurrentHashMap<>();
+    // 原生文件选择：页面发 rpc"pick-file" → 系统选择器 → MainActivity 回传 → 这里直接发送。
+    // 全程不经手页面（页面可以重载/重建都不影响），解决"选完文件跳回初始界面、发送失败"。
+    /** 系统选择器必须由 Activity startActivityForResult 发起：从 Service 上下文 startActivity 拿不到
+     *  onActivityResult 回传，选择结果会丢、pendingPick 永远挂着（"已有一个文件选择正在进行"卡死）。 */
+    public interface PickStarter { boolean startPick(Intent intent); }
+    public volatile PickStarter pickStarter;
+    private volatile JSONObject pendingPick; // {uid, kind, original, chatKey}
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
 
@@ -84,6 +101,8 @@ public class Bridge extends NanoWSD {
         long lastProgress = System.currentTimeMillis();
         final Map<Integer, byte[]> buf = new HashMap<>();
         final Set<Integer> inFlight = new HashSet<>();
+        final Map<Integer, Long> reqAt = new HashMap<>();   // seq -> 请求时刻（块超时重传用）
+        final Map<Integer, Integer> tries = new HashMap<>(); // seq -> 重试次数
     }
 
     public Bridge(Context ctx, File dataDir, int uiPort, int p2pPort, Listener listener) {
@@ -101,15 +120,23 @@ public class Bridge extends NanoWSD {
         downloadsDir.mkdirs();
         this.store = new LocalStore(dataDir);
         loadLocal();
+        loadReadMarks();
+        loadRecalled();
+        loadDownloadsDone();
         link = new PeerLink(String.valueOf(profile.optLong("accountId")), p2pPort, new PeerLink.Listener() {
             @Override public void onPeerOnline(String accountId) {
                 link.pushProfile(accountId, Bridge.this.profile);
+                flushReadPending("p" + accountId); // 对方刚上线：补发之前没送出的已读回执
                 broadcastPeers();
             }
             @Override public void onPeerOffline(String accountId) { broadcastPeers(); }
-            @Override public void onPeerMessage(PeerLink.PeerMsg m) { onPeerMessage(m); }
-            @Override public void onPeerProfile(String id, String nickname, String avatar) { onPeerProfile(id, nickname, avatar); }
-            @Override public void onFileFrame(String from, JSONObject frame) { onFileFrame(from, frame); }
+            // 注意：必须写 Bridge.this.xxx —— 匿名内部类里直接写 onPeerMessage(m) 会解析成
+            // 它自己这个 @Override 方法，造成无限自递归 → StackOverflowError → 连接线程死掉。
+            // 这是"手机端收不到消息 / 绿灰交替"的真正元凶。
+            @Override public void onPeerMessage(PeerLink.PeerMsg m) { Bridge.this.onPeerMessage(m); }
+            @Override public void onPeerRead(String accountId, long ts) { Bridge.this.onPeerRead(accountId, ts); }
+            @Override public void onPeerProfile(String id, String nickname, String avatar) { Bridge.this.onPeerProfile(id, nickname, avatar); }
+            @Override public void onFileFrame(String from, JSONObject frame) { Bridge.this.onFileFrame(from, frame); }
             @Override public void onEndpointLearned(String accountId, String endpoint) {
                 // 对方换网后连进来 → 自动把它的最新 IP 记进联系人（网络环境变化免手填）
                 try {
@@ -129,7 +156,7 @@ public class Bridge extends NanoWSD {
             @Override public void log(String msg, String level) { listener.log(msg, level); }
         });
         loadOutRegistry();
-        scheduler.scheduleWithFixedDelay(this::watchdog, 15, 15, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(this::watchdog, 5, 5, TimeUnit.SECONDS);
     }
 
     // ---------- 生命周期 ----------
@@ -168,6 +195,7 @@ public class Bridge extends NanoWSD {
     private void refreshRelay() {
         if (openp2pToken.isEmpty()) { op2pStatus = "未设置令牌"; stopRelay(); return; }
         pool.execute(() -> {
+            synchronized (relayLock) {
             try {
                 File workDir = new File(dataDir, "openp2p");
                 //noinspection ResultOfMethodCallIgnored
@@ -200,6 +228,9 @@ public class Bridge extends NanoWSD {
                        .put("ShareBandwidth", 10).put("ServerHost", "api.openp2p.cn").put("ServerPort", 27183);
                 J cfg = new J().put("network", network).put("apps", apps);
                 writeFile(new File(workDir, "config.json"), cfg.toString().getBytes(StandardCharsets.UTF_8));
+                // 广电物联网卡等运营商会丢弃境外 UDP/53，穿透程序会卡在「等待登录…」。
+                // 已授权过 VPN 时顺手拉起 DNS 修复隧道（只接管公共 DNS 的 53 端口，不动其它流量）。
+                try { com.arktalk.app.DnsTunnel.ensureStarted(ctx); } catch (Throwable ignore) { }
                 stopRelay();
                 // 穿透程序放在 assets 里，首次运行复制到私有目录再执行：
                 // Android 10+ 禁止执行"安装时解压的 lib"以外的可执行文件时，
@@ -250,6 +281,7 @@ public class Bridge extends NanoWSD {
                 op2pStatus = "启动失败：" + e.getMessage();
                 listener.log("OpenP2P 启动失败：" + e.getMessage(), "warn");
             }
+            }
         });
     }
 
@@ -296,28 +328,79 @@ public class Bridge extends NanoWSD {
     }
 
     private void stopRelay() {
-        if (op2pProc != null) { op2pProc.destroy(); op2pProc = null; }
+        Process p = op2pProc;
+        op2pProc = null;
+        if (p != null) {
+            try { p.destroy(); } catch (Throwable ignore) { }
+            try { if (!p.waitFor(400, TimeUnit.MILLISECONDS)) p.destroyForcibly(); } catch (Throwable ignore) { }
+        }
+        killStrayRelay();
         op2pStatus = "未运行";
     }
 
+    /**
+     * 清掉同 UID 下残留的穿透进程。
+     * 同一个节点名 arktalk-<账号> 在服务器上只允许一条连接，两个实例会互相踢下线，
+     * 症状就是界面上的在线圆点每隔几秒灰一次、对端一直显示「离线」。
+     * destroy() 只发 SIGTERM，Go 进程不一定马上退，所以每次启动前按 /proc 扫一遍。
+     */
+    private void killStrayRelay() {
+        File[] all = new File("/proc").listFiles();
+        if (all == null) return;
+        int self = android.os.Process.myPid();
+        for (File d : all) {
+            String name = d.getName();
+            if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
+            int pid;
+            try { pid = Integer.parseInt(name); } catch (Exception e) { continue; }
+            if (pid == self) continue;
+            try {
+                byte[] buf = new byte[256];
+                java.io.FileInputStream in = new java.io.FileInputStream(new File(d, "cmdline"));
+                int n = in.read(buf);
+                in.close();
+                if (n <= 0) continue;
+                String cmd = new String(buf, 0, n, StandardCharsets.UTF_8).replace('\0', ' ');
+                if (!cmd.contains("openp2p-bin")) continue;
+                android.util.Log.i("ArkTalk", "清理残留穿透进程 pid=" + pid);
+                android.os.Process.killProcess(pid);
+                listener.log("OpenP2P：清理残留实例 pid=" + pid, "info");
+            } catch (Throwable ignore) { }
+        }
+    }
+
     // ---------- HTTP ----------
+    /**
+     * 本机可对外宣告的 IPv4。
+     * 必须排除虚拟网卡：DNS 修复隧道的 TUN 是 10.66.66.1，广播出去会让对方照着拨一个
+     * 根本不存在的地址（本机自己也会去拨），表现为在线状态周期性闪断。
+     */
+    private org.json.JSONArray lanAddrs() {
+        org.json.JSONArray lan = new org.json.JSONArray();
+        try {
+            for (java.util.Enumeration<java.net.NetworkInterface> en = java.net.NetworkInterface.getNetworkInterfaces(); en.hasMoreElements(); ) {
+                java.net.NetworkInterface ni = en.nextElement();
+                if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
+                String nm = ni.getName() == null ? "" : ni.getName();
+                if (nm.startsWith("tun") || nm.startsWith("ppp")) continue;
+                for (java.net.InetAddress a : java.util.Collections.list(ni.getInetAddresses())) {
+                    if (a.isLoopbackAddress() || !(a instanceof java.net.Inet4Address)) continue;
+                    String ip = a.getHostAddress();
+                    if (ip.startsWith("10.66.66.") || ip.startsWith("169.254.")) continue;
+                    lan.put(ip);
+                }
+            }
+        } catch (Exception ignore) { }
+        return lan;
+    }
+
     @Override public Response serve(IHTTPSession session) {
         String uri = session.getUri();
         if ("/api/config".equals(uri)) {
             J cfg = new J();
             cfg.put("uiToken", uiToken).put("selfId", profile.optLong("accountId")).put("p2pPort", p2pPort);
             // 本机所有局域网 IPv4（供“复制连接信息”用）
-            org.json.JSONArray lan = new org.json.JSONArray();
-            try {
-                for (java.util.Enumeration<java.net.NetworkInterface> en = java.net.NetworkInterface.getNetworkInterfaces(); en.hasMoreElements(); ) {
-                    java.net.NetworkInterface ni = en.nextElement();
-                    if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
-                    for (java.net.InetAddress a : java.util.Collections.list(ni.getInetAddresses())) {
-                        if (!a.isLoopbackAddress() && a instanceof java.net.Inet4Address) lan.put(a.getHostAddress());
-                    }
-                }
-            } catch (Exception ignore) { }
-            cfg.put("lanAddrs", lan);
+            cfg.put("lanAddrs", lanAddrs());
             cfg.put("op2pTokenSet", !openp2pToken.isEmpty());
             return newFixedLengthResponse(Response.Status.OK, "application/json", cfg.toString());
         }
@@ -330,7 +413,10 @@ public class Bridge extends NanoWSD {
         if (path.contains("..")) return notFound();
         byte[] body = readAsset("www/" + path);
         if (body == null) return notFound();
-        return newFixedLengthResponse(Response.Status.OK, mimeOf(path), new ByteArrayInputStream(body), (long) body.length);
+        // no-store：WebView 升级 APK 后不许再用缓存里的旧 app.js（否则"新功能不生效"）
+        Response res = newFixedLengthResponse(Response.Status.OK, mimeOf(path), new ByteArrayInputStream(body), (long) body.length);
+        res.addHeader("Cache-Control", "no-store");
+        return res;
     }
 
     private Response notFound() {
@@ -356,8 +442,24 @@ public class Bridge extends NanoWSD {
         if (p.endsWith(".css")) return "text/css; charset=utf-8";
         if (p.endsWith(".png")) return "image/png";
         if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+        if (p.endsWith(".gif")) return "image/gif";
+        if (p.endsWith(".webp")) return "image/webp";
         if (p.endsWith(".ico")) return "image/x-icon";
         if (p.endsWith(".svg")) return "image/svg+xml";
+        // 收到/发出的文件类型：决定它在"下载"里会不会被系统正确归类
+        if (p.endsWith(".pdf")) return "application/pdf";
+        if (p.endsWith(".zip")) return "application/zip";
+        if (p.endsWith(".txt") || p.endsWith(".md")) return "text/plain";
+        if (p.endsWith(".json")) return "application/json";
+        if (p.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (p.endsWith(".mp4")) return "video/mp4";
+        if (p.endsWith(".mp3")) return "audio/mpeg";
+        if (p.endsWith(".doc")) return "application/msword";
+        if (p.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        if (p.endsWith(".xls")) return "application/vnd.ms-excel";
+        if (p.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        if (p.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+        if (p.endsWith(".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
         return "application/octet-stream";
     }
 
@@ -415,19 +517,47 @@ public class Bridge extends NanoWSD {
             String fid = UUID.randomUUID().toString();
             File dest = new File(filesDir, fid);
             long size = 0;
+            // 关键：必须按 Content-Length 读，不能一直读到 EOF。
+            // XHR 在上传完成前不会关连接，读到 EOF 会永久挂住（界面永远停在"上传中…"）。
+            // 注意 IHTTPSession 接口没有 getBodySize()，只能从请求头取；部分 WebView 用
+            // chunked 编码时不带 content-length，再用反射找实现类的 getBodySize() 兜底。
+            long declared = 0;
+            try {
+                String cl = session.getHeaders().get("content-length");
+                if (cl != null) declared = Long.parseLong(cl.trim());
+            } catch (Exception ignore) { /* 继续走反射兜底 */ }
+            if (declared <= 0) {
+                try {
+                    java.lang.reflect.Method m = session.getClass().getMethod("getBodySize");
+                    declared = ((Number) m.invoke(session)).longValue();
+                } catch (Throwable ignore) { /* 拿不到长度就只能靠 socket 超时保护 */ }
+            }
+            long remain = declared;
             try (InputStream in = session.getInputStream();
                  OutputStream out = new FileOutputStream(dest)) {
                 byte[] buf = new byte[64 * 1024];
-                int n;
-                while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); size += n; }
+                while (remain > 0) {
+                    int want = (int) Math.min(buf.length, remain);
+                    int n = in.read(buf, 0, want);
+                    if (n <= 0) break;
+                    out.write(buf, 0, n);
+                    size += n;
+                    remain -= n;
+                }
+            }
+            if (size == 0) {
+                //noinspection ResultOfMethodCallIgnored
+                dest.delete();
+                listener.log("上传失败：请求体为空（Content-Length=" + declared + "）", "warn");
+                return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "empty body");
             }
             outFiles.put(fid, new J().put("name", name).put("size", size));
             saveOutRegistry();
             listener.log("上传完成：" + name + "（" + size + " B）", "info");
             J resp = new J().put("fileId", fid).put("name", name).put("size", size);
             return newFixedLengthResponse(Response.Status.OK, "application/json", resp.toString());
-        } catch (Exception e) {
-            listener.log("上传失败：" + e.getMessage(), "warn");
+        } catch (Throwable e) {
+            listener.log("上传失败：" + e, "warn");
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "upload failed");
         }
     }
@@ -461,7 +591,11 @@ public class Bridge extends NanoWSD {
             try { message = frame.getTextPayload(); } catch (Exception e) { return; }
             JSONObject msg;
             try { msg = new JSONObject(message); } catch (Exception e) { return; }
-            pool.execute(() -> handleUiFrame(this, msg));
+            // 兜底：界面帧处理里任何 Error（含 StackOverflowError）都不能杀掉工作线程/进程
+            pool.execute(() -> {
+                try { handleUiFrame(this, msg); }
+                catch (Throwable t) { listener.log("界面帧处理失败（已隔离）：" + t, "warn"); }
+            });
         }
         @Override protected void onPong(NanoWSD.WebSocketFrame f) { }
         @Override protected void onException(java.io.IOException e) {
@@ -473,16 +607,23 @@ public class Bridge extends NanoWSD {
         String type = msg.optString("type", "");
         switch (type) {
             case "history": { // 本机记录（唯一来源，离线信息留在本机）
+                JSONArray msgs = store.read(msg.optString("chatKey", ""), msg.optInt("limit", 50));
+                JSONArray annotated = new JSONArray();
+                for (int i = 0; i < msgs.length(); i++) {
+                    annotated.put(annotate(msg.optString("chatKey", ""), msgs.optJSONObject(i)));
+                }
                 J resp = new J();
                 resp.put("type", "history")
                         .put("chatKey", msg.optString("chatKey", ""))
-                        .put("messages", store.read(msg.optString("chatKey", ""), msg.optInt("limit", 50)))
+                        .put("messages", annotated)
                         .put("source", "local");
                 sendToUi(ws, resp);
                 break;
             }
             case "read": {
-                unread.put(msg.optString("chatKey", ""), 0);
+                String rk = msg.optString("chatKey", "");
+                unread.put(rk, 0);
+                sendReadReceipt(rk); // 已读回执：让对方那条消息变"已读"
                 J b = new J();
                 b.put("type", "unread").put("unread", unreadJson());
                 broadcast(b);
@@ -535,6 +676,10 @@ public class Bridge extends NanoWSD {
             case "send-private": return sendPrivate(p);
             case "send-to-group": return sendToGroup(p);
             case "send-file": return sendFile(p);
+            case "pick-file": return startPick(p);
+            case "open-location": return openLocation(p);
+            case "recall-message": return recallMessage(p);
+            case "save-image": return saveImage(p);
             case "download-file": return downloadFile(p);
             case "peers": return new J().put("peers", link.onlineMap());
             case "relay-status": {
@@ -554,12 +699,139 @@ public class Bridge extends NanoWSD {
                 return j;
             }
             case "set-openp2p-token": return setOpenP2pToken(p);
+            case "dns-tunnel": {
+                J j = new J();
+                boolean authorized;
+                try { authorized = android.net.VpnService.prepare(ctx) == null; } catch (Throwable e) { authorized = false; }
+                j.put("running", com.arktalk.app.DnsTunnel.running);
+                j.put("authorized", authorized);
+                j.put("intercepted", com.arktalk.app.DnsTunnel.intercepted);
+                j.put("answered", com.arktalk.app.DnsTunnel.answered);
+                j.put("upstream", com.arktalk.app.DnsTunnel.upstream);
+                j.put("err", com.arktalk.app.DnsTunnel.lastErr);
+                j.put("otherVpn", com.arktalk.app.DnsTunnel.otherVpnActive(ctx));
+                return j;
+            }
+            case "diag-pack": return diagPack();
             default: throw new Exception("未知操作：" + name);
         }
     }
 
-    private JSONObject setOpenP2pToken(JSONObject p) {
-        openp2pToken = p == null ? "" : p.optString("token", "").trim();
+    /**
+     * 诊断包：把排查需要的信息一次性打出来（不含令牌明文、不含聊天内容）。
+     * 用于定位「已登录但对端离线」「在线状态绿灰交替」这类问题。
+     */
+    private JSONObject diagPack() {
+        J d = new J();
+        d.put("time", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(new java.util.Date()));
+        d.put("app", "ArkTalk Android");
+        String ver = "?";
+        try { ver = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName; } catch (Throwable ignore) { }
+        d.put("version", ver);
+        d.put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
+        d.put("android", android.os.Build.VERSION.RELEASE + " (SDK " + android.os.Build.VERSION.SDK_INT + ")");
+        d.put("accountId", profile.optLong("accountId"));
+        d.put("nickname", profile.optString("nickname", ""));
+        d.put("p2pPort", p2pPort);
+        d.put("lanAddrs", lanAddrs());
+        d.put("peers", link.onlineMap());
+        d.put("links", link.linkStats());
+        // 文件传输现场：下载卡住时看这里（哪块没回来、哪些块在途）
+        try {
+            org.json.JSONArray act = new org.json.JSONArray();
+            for (DownloadJob j : new ArrayList<>(downloads.values())) {
+                act.put(new J().put("fileId", j.fileId).put("name", j.name).put("size", j.size)
+                        .put("got", j.got).put("seqIssued", j.seq).put("nextWrite", j.nextWrite)
+                        .put("inFlight", new org.json.JSONArray(j.inFlight))
+                        .put("eof", j.eofSeen).put("idleMs", System.currentTimeMillis() - j.lastProgress));
+            }
+            d.put("files", new J().put("downloadsDir", downloadsDir.getAbsolutePath())
+                    .put("knownOut", outFiles.size()).put("active", act));
+        } catch (Throwable ignore) { }
+        // 通知是否被系统/用户关掉（排查"收不到通知"第一现场）
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager) ctx.getSystemService(android.content.Context.NOTIFICATION_SERVICE);
+            d.put("notif", new J()
+                    .put("enabled", nm != null && nm.areNotificationsEnabled())
+                    .put("foreground", com.arktalk.app.Notifier.isForeground())
+                    .put("channel", nm == null || nm.getNotificationChannel("arktalk-msg") == null ? "未创建" : nm.getNotificationChannel("arktalk-msg").getImportance()));
+        } catch (Throwable ignore) { }
+
+        org.json.JSONArray fr = new org.json.JSONArray();
+        try {
+            for (int i = 0; i < localFriends.length(); i++) {
+                JSONObject f = localFriends.optJSONObject(i);
+                if (f == null) continue;
+                fr.put(new J().put("id", f.optLong("user_id"))
+                        .put("nickname", f.optString("nickname", ""))
+                        .put("endpoint", f.optString("endpoint", "")));
+            }
+        } catch (Throwable ignore) { }
+        d.put("friends", fr);
+
+        J relay = new J();
+        Process pr = op2pProc;
+        boolean alive;
+        if (pr == null) alive = false;
+        else { try { pr.exitValue(); alive = false; } catch (IllegalThreadStateException e) { alive = true; } }
+        relay.put("tokenSet", !openp2pToken.isEmpty());
+        relay.put("running", alive);
+        relay.put("node", "arktalk-" + profile.optLong("accountId"));
+        relay.put("status", op2pStatus);
+        org.json.JSONArray lg = new org.json.JSONArray();
+        synchronized (op2pLog) { for (String s : op2pLog) lg.put(s); }
+        relay.put("log", lg);
+        d.put("relay", relay);
+
+        J dns = new J();
+        dns.put("running", com.arktalk.app.DnsTunnel.running);
+        dns.put("intercepted", com.arktalk.app.DnsTunnel.intercepted);
+        dns.put("answered", com.arktalk.app.DnsTunnel.answered);
+        dns.put("upstream", com.arktalk.app.DnsTunnel.upstream);
+        dns.put("err", com.arktalk.app.DnsTunnel.lastErr);
+        dns.put("otherVpn", com.arktalk.app.DnsTunnel.otherVpnActive(ctx));
+        d.put("dns", dns);
+
+        String crash = readCrashTail();
+        d.put("crash", crash.length() > 1200 ? crash.substring(crash.length() - 1200) : crash);
+        // 顺手落成文件，直接发出去就行
+        try { d.put("file", writeDiagFile(d)); } catch (Throwable t) { d.put("file", ""); }
+        return d;
+    }
+
+    /** 把诊断包写成 json 文件：优先公共"下载/ArkTalk"（Android 10+ 免权限），失败退回应用目录。 */
+    private String writeDiagFile(JSONObject d) {
+        String name = "arktalk-diag-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(new java.util.Date()) + ".json";
+        byte[] bytes;
+        try { bytes = d.toString(2).getBytes(StandardCharsets.UTF_8); }
+        catch (Throwable t) { bytes = d.toString().getBytes(StandardCharsets.UTF_8); }
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/ArkTalk");
+                android.net.Uri uri = ctx.getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri != null) {
+                    java.io.OutputStream os = ctx.getContentResolver().openOutputStream(uri);
+                    if (os != null) { os.write(bytes); os.flush(); os.close(); return "下载/ArkTalk/" + name; }
+                }
+            } catch (Throwable ignore) { /* 落公网目录失败就走下面 */ }
+        }
+        try {
+            File dir = new File(ctx.getExternalFilesDir(null), "diag");
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            File f = new File(dir, name);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(f);
+            fo.write(bytes); fo.flush(); fo.close();
+            return f.getAbsolutePath();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private JSONObject setOpenP2pToken(JSONObject p) {        openp2pToken = p == null ? "" : p.optString("token", "").trim();
         saveLocal();
         refreshRelay();
         listener.log(openp2pToken.isEmpty() ? "跨网穿透已停用" : "跨网穿透已启用", "info");
@@ -693,7 +965,8 @@ public class Bridge extends NanoWSD {
                 .put("message", segs)
                 .put("raw_message", "")
                 .put("self_sent", true)
-                .put("queued", envelope.optBoolean("queued", false));
+                .put("queued", envelope.optBoolean("queued", false))
+                .put("read", false); // 发出去先算未读，收到对方回执后变已读
         try { store.append("p" + uid, record); } catch (Exception e) { listener.log("落盘失败：" + e.getMessage(), "warn"); }
         J b = new J().put("type", "self-msg").put("chatKey", "p" + uid).put("record", record);
         broadcast(b);
@@ -715,6 +988,180 @@ public class Bridge extends NanoWSD {
         JSONArray segs = new JSONArray().put(new J().put("type", "file")
                 .put("data", new J().put("file_id", fid).put("name", info.optString("name", "")).put("size", info.optLong("size"))));
         return sendToPeerPersist(uid, segs);
+    }
+
+    // ---------- 原生文件选择（选完直接发，页面不参与，页面重载也不丢） ----------
+
+    /** 页面点 📎/🖼️：拉起系统文件选择器。选择结果由 MainActivity.onActivityResult 回传 onPickResult。 */
+    private JSONObject startPick(JSONObject p) throws Exception {
+        long uid = p.optLong("userId", -1);
+        if (findFriend(uid) == null) throw new Exception("对方不在联系人列表，请先手动添加");
+        String kind = p.optString("kind", "any");
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("image".equals(kind) ? "image/*" : "*/*");
+        PickStarter ps = pickStarter;
+        boolean launched = false;
+        if (ps != null) { try { launched = ps.startPick(i); } catch (Throwable e) { launched = false; } }
+        if (!launched) throw new Exception("界面未就绪，无法打开文件选择器，请稍后再试");
+        JSONObject mine = new J().put("uid", uid).put("kind", kind)
+                .put("original", p.optBoolean("original", false))
+                .put("chatKey", "p" + uid);
+        pendingPick = mine;
+        // 兜底：3 分钟没选（用户切走/回传丢失）自动释放，避免永久卡死
+        scheduler.schedule(() -> {
+            if (pendingPick == mine) {
+                pendingPick = null;
+                broadcast(new J().put("type", "send-hint").put("text", "文件选择已取消（超时），可重新点 📎 选择"));
+            }
+        }, 3, TimeUnit.MINUTES);
+        return new J().put("started", true);
+    }
+
+    /** MainActivity 文件选择器回传（requestCode 43）。 */
+    public void onPickResult(boolean ok, android.net.Uri uri) {
+        JSONObject pick = pendingPick;
+        pendingPick = null;
+        if (pick == null) return;
+        if (!ok || uri == null) { listener.log("已取消文件选择", "info"); return; }
+        pool.execute(() -> {
+            try { finishPick(pick, uri); }
+            catch (Throwable e) {
+                listener.log("文件发送失败：" + e.getMessage(), "warn");
+                broadcast(new J().put("type", "send-hint").put("text", "文件发送失败：" + e.getMessage()));
+            }
+        });
+    }
+
+    /** 把选中的内容复制到本机、按类型发送（图片可压缩/原图，其余发文件卡片）。 */
+    private void finishPick(JSONObject pick, android.net.Uri uri) throws Exception {
+        long uid = pick.optLong("uid", -1);
+        boolean wantImage = "image".equals(pick.optString("kind"));
+        boolean original = pick.optBoolean("original", false);
+        String name = queryDisplayName(uri);
+        name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+        if (name.length() > 120) name = name.substring(name.length() - 120);
+        if (name.isEmpty()) name = wantImage ? "图片.jpg" : "file";
+
+        File f = File.createTempFile("pick-", "", filesDir);
+        long size;
+        try (InputStream in = ctx.getContentResolver().openInputStream(uri);
+             OutputStream out = new FileOutputStream(f)) {
+            if (in == null) throw new Exception("无法读取所选内容");
+            byte[] buf = new byte[64 * 1024];
+            size = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); size += n; }
+        }
+        if (size == 0) { f.delete(); throw new Exception("所选内容为空"); }
+
+        // 图片：压缩（或原图但超过 12MB）→ 降采样转 JPEG data URL；否则按原图字节发
+        if (wantImage) {
+            boolean tryCompress = !original || size > 12 * 1024 * 1024;
+            if (tryCompress) {
+                String dataUrl = compressToDataUrl(f, 1280);
+                if (dataUrl != null) {
+                    f.delete();
+                    if (original) broadcast(new J().put("type", "send-hint").put("text", "原图超过 12MB，已自动转为压缩发送"));
+                    JSONArray segs = new JSONArray().put(new J().put("type", "image")
+                            .put("data", new J().put("url", dataUrl)));
+                    sendToPeerPersist(uid, segs);
+                    return;
+                }
+                // 解码失败（可能不是图片）→ 落到文件卡片发送
+            } else if (size <= 12 * 1024 * 1024) {
+                String dataUrl = "data:image/jpeg;base64,";
+                String lower = name.toLowerCase();
+                String mime = lower.endsWith(".png") ? "image/png" : (lower.endsWith(".webp") ? "image/webp" : (lower.endsWith(".gif") ? "image/gif" : "image/jpeg"));
+                dataUrl = "data:" + mime + ";base64," + android.util.Base64.encodeToString(readAll(f), android.util.Base64.NO_WRAP);
+                f.delete();
+                JSONArray segs = new JSONArray().put(new J().put("type", "image")
+                        .put("data", new J().put("url", dataUrl).put("original", true)));
+                sendToPeerPersist(uid, segs);
+                return;
+            } else {
+                f.delete();
+                throw new Exception("原图超过 12MB 且无法压缩，请改用压缩发送");
+            }
+        }
+
+        // 文件卡片：登记 outFiles 后发卡片消息
+        String fid = UUID.randomUUID().toString();
+        File dest = new File(filesDir, fid);
+        if (!f.renameTo(dest)) {
+            try (InputStream in = new FileInputStream(f); OutputStream out = new FileOutputStream(dest)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            f.delete();
+        }
+        outFiles.put(fid, new J().put("name", name).put("size", size));
+        saveOutRegistry();
+        JSONArray segs = new JSONArray().put(new J().put("type", "file")
+                .put("data", new J().put("file_id", fid).put("name", name).put("size", size)));
+        sendToPeerPersist(uid, segs);
+    }
+
+    /** ContentResolver 查显示名（OpenableColumns），查不到退 lastPathSegment。 */
+    private String queryDisplayName(android.net.Uri uri) {
+        try {
+            android.database.Cursor c = ctx.getContentResolver().query(uri, null, null, null, null);
+            if (c != null) {
+                try {
+                    int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (idx >= 0 && c.moveToFirst()) {
+                        String s = c.getString(idx);
+                        if (s != null && !s.isEmpty()) return s;
+                    }
+                } finally { c.close(); }
+            }
+        } catch (Throwable ignore) { }
+        String s = uri.getLastPathSegment();
+        return s == null ? "" : s;
+    }
+
+    /** 降采样 + JPEG 压缩成 data URL；解码失败返回 null（调用方回退为文件发送）。 */
+    private String compressToDataUrl(File f, int maxDim) {
+        try {
+            android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(f.getPath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            while (Math.max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim) sample *= 2;
+            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(f.getPath(), opts);
+            if (bmp == null) return null;
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bo);
+            bmp.recycle();
+            return "data:image/jpeg;base64," + android.util.Base64.encodeToString(bo.toByteArray(), android.util.Base64.NO_WRAP);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private byte[] readAll(File f) throws Exception {
+        try (FileInputStream in = new FileInputStream(f); ByteArrayOutputStream bo = new ByteArrayOutputStream((int) Math.min(f.length(), 32 * 1024 * 1024))) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            return bo.toByteArray();
+        }
+    }
+
+    /** "打开位置"：安卓没有资源管理器定位，打开系统"下载"应用（保存位置就在 下载/ArkTalk）。 */
+    private JSONObject openLocation(JSONObject p) throws Exception {
+        try {
+            Intent i = new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return new J().put("ok", true);
+        } catch (Throwable e) {
+            throw new Exception("无法打开下载目录：" + e.getMessage());
+        }
     }
 
     private JSONObject sendToGroup(JSONObject p) throws Exception {
@@ -753,7 +1200,10 @@ public class Bridge extends NanoWSD {
 
     // ---------- 文件传输（收方驱动） ----------
     private JSONObject downloadFile(JSONObject p) throws Exception {
-        String peerId = String.valueOf(p.opt("userId"));
+        // 注意：不能用 String.valueOf(p.opt(...))——org.json 若把数字解析成 Double，
+        // 会得到 "7.57753448E8" 这种字符串，联系人比对必然失败（"只能向联系人下载文件"）
+        long uidVal = p.optLong("userId", -1);
+        String peerId = uidVal > 0 ? String.valueOf(uidVal) : String.valueOf(p.opt("userId") == null ? "" : p.opt("userId")).trim();
         String fid = p.optString("fileId", "").trim();
         if (peerId.isEmpty() || fid.isEmpty()) throw new Exception("参数缺失");
         boolean isFriend = false;
@@ -762,6 +1212,12 @@ public class Bridge extends NanoWSD {
             if (f != null && String.valueOf(f.optLong("user_id")).equals(peerId)) { isFriend = true; break; }
         }
         if (!isFriend) throw new Exception("只能向联系人下载文件");
+        // 下过的直接回答"已经保存到哪"，不再重新拉一遍
+        JSONObject done = downloadsDone.get(fid);
+        if (done != null && !done.optString("path", "").isEmpty() && new File(done.optString("path")).exists()) {
+            return new J().put("started", true).put("exists", true).put("already", true)
+                    .put("where", done.optString("where", "")).put("path", done.optString("path", ""));
+        }
         if (downloads.containsKey(fid)) return new J().put("started", true).put("exists", true);
         long total = Math.max(0, p.optLong("size", 0));
         String safe = p.optString("name", "file").replaceAll("[\\\\/:*?\"<>|]", "_");
@@ -796,6 +1252,7 @@ public class Bridge extends NanoWSD {
             if (job.size > 0 && offset >= job.size) return;
             int seq = job.seq++;
             job.inFlight.add(seq);
+            job.reqAt.put(seq, System.currentTimeMillis());
             J req = new J().put("type", "file-req").put("fileId", job.fileId).put("seq", seq).put("chunkSize", CHUNK);
             if (!link.sendFrame(job.peerId, req)) {
                 job.inFlight.remove(seq);
@@ -811,6 +1268,8 @@ public class Bridge extends NanoWSD {
         int seq = f.optInt("seq", -1);
         if (!job.inFlight.contains(seq)) return;
         job.inFlight.remove(seq);
+        job.reqAt.remove(seq);
+        job.tries.remove(seq);
         if (f.optBoolean("eof", false)) job.eofSeen = true;
         byte[] data;
         try { data = android.util.Base64.decode(f.optString("data", ""), android.util.Base64.DEFAULT); } catch (Exception e) { data = new byte[0]; }
@@ -840,9 +1299,62 @@ public class Bridge extends NanoWSD {
         try { job.out.close(); } catch (Exception ignore) { }
         downloads.remove(job.fileId);
         try { link.sendFrame(job.peerId, new J().put("type", "file-done").put("fileId", job.fileId)); } catch (Exception ignore) { }
+        // 落到用户真能找到的地方：公共「下载/ArkTalk」（API 29+ 免权限）
+        String[] pub = publishDownload(job.dest, job.name);
+        if (pub != null && !pub[1].equals(job.dest.getAbsolutePath())) {
+            //noinspection ResultOfMethodCallIgnored
+            job.dest.delete();
+        }
+        String where = pub == null ? job.dest.getAbsolutePath() : pub[0];
+        String full = pub == null ? job.dest.getAbsolutePath() : pub[1];
+        // 登记到"已下载"名册：下次进会话卡片直接显示"已保存"，不用重新拉
+        try {
+            downloadsDone.put(job.fileId, new J().put("where", where).put("path", full)
+                    .put("size", job.size).put("time", System.currentTimeMillis() / 1000));
+            saveDownloadsDone();
+        } catch (Exception ignore) { }
         broadcast(new J().put("type", "file-done").put("fileId", job.fileId)
-                .put("name", job.name).put("path", job.dest.getAbsolutePath()).put("size", job.size));
-        listener.log("文件已保存：" + job.dest.getAbsolutePath(), "info");
+                .put("name", job.name).put("path", full).put("where", where).put("size", job.size));
+        listener.log("文件已保存：" + where, "info");
+    }
+
+    /** 把临时下载文件搬到公共「下载/ArkTalk」，返回 {可见路径, 完整路径}；失败返回 null。 */
+    private String[] publishDownload(File src, String name) {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mimeOf(name));
+                cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/ArkTalk");
+                android.net.Uri uri = ctx.getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri != null) {
+                    java.io.OutputStream os = ctx.getContentResolver().openOutputStream(uri);
+                    if (os != null) {
+                        java.io.InputStream in = new java.io.FileInputStream(src);
+                        byte[] b = new byte[256 * 1024];
+                        int n;
+                        while ((n = in.read(b)) > 0) os.write(b, 0, n);
+                        in.close(); os.flush(); os.close();
+                        return new String[]{ "下载/ArkTalk/" + name, "下载/ArkTalk/" + name };
+                    }
+                }
+            } catch (Throwable ignore) { /* 落公共目录失败就走下面 */ }
+        }
+        try {
+            File dir = new File(ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), "ArkTalk");
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            File dst = new File(dir, name);
+            java.io.InputStream in = new java.io.FileInputStream(src);
+            java.io.OutputStream out = new java.io.FileOutputStream(dst);
+            byte[] b = new byte[256 * 1024];
+            int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+            in.close(); out.flush(); out.close();
+            return new String[]{ dst.getAbsolutePath(), dst.getAbsolutePath() };
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private void abortDownload(String fid, String reason) {
@@ -859,7 +1371,19 @@ public class Bridge extends NanoWSD {
     private void watchdog() {
         long now = System.currentTimeMillis();
         for (DownloadJob job : new HashSet<>(downloads.values())) {
-            if (now - job.lastProgress > 90000) abortDownload(job.fileId, "传输超时");
+            if (job.done) continue;
+            if (now - job.lastProgress > 90000) { abortDownload(job.fileId, "传输超时（90 秒无进展）"); continue; }
+            // 卡住的块单独重发：隧道抖动时不再整单超时，重试 6 次仍失败才放弃
+            for (Integer seq : new ArrayList<>(job.inFlight)) {
+                long at = job.reqAt.containsKey(seq) ? job.reqAt.get(seq) : 0L;
+                if (now - at < 12000) continue;
+                int n = (job.tries.containsKey(seq) ? job.tries.get(seq) : 0) + 1;
+                if (n > 6) { abortDownload(job.fileId, "第 " + seq + " 块重试 6 次仍失败"); break; }
+                job.tries.put(seq, n);
+                job.reqAt.put(seq, now);
+                J req = new J().put("type", "file-req").put("fileId", job.fileId).put("seq", seq).put("chunkSize", CHUNK);
+                if (!link.sendFrame(job.peerId, req)) { abortDownload(job.fileId, "对方设备离线，无法继续传输"); break; }
+            }
         }
     }
 
@@ -939,9 +1463,210 @@ public class Bridge extends NanoWSD {
                 .put("raw_message", "");
         try { store.append(key, record); } catch (Exception e) { listener.log("落盘失败：" + e.getMessage(), "warn"); }
         unread.put(key, unread.getOrDefault(key, 0) + 1);
+        // 后台收到消息 → 通知栏提示「谁 + 内容」；界面在前台时不打扰（用户自己看得见）
+        try {
+            if (!com.arktalk.app.Notifier.isForeground()) {
+                com.arktalk.app.Notifier.showMessage(ctx, Long.parseLong(m.from), name, previewOfSegs(m.segs));
+            }
+        } catch (Throwable ignore) { }
         J b = new J().put("type", "event").put("chatKey", key).put("record", record)
                 .put("unread", unreadJson()).put("chats", chatSummaries());
         broadcast(b);
+    }
+
+    /** 把消息段压成一行通知文案（文本原样，媒体给占位符）。 */
+    private static String previewOfSegs(JSONArray segs) {
+        if (segs == null) return "（新消息）";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < segs.length() && sb.length() < 100; i++) {
+            JSONObject s = segs.optJSONObject(i);
+            if (s == null) continue;
+            String t = s.optString("type", "");
+            JSONObject d = s.optJSONObject("data");
+            switch (t) {
+                case "text": sb.append(d == null ? "" : d.optString("text", "")); break;
+                case "image": sb.append("[图片]"); break;
+                case "file": sb.append("[文件] ").append(d == null ? "" : d.optString("name", "")); break;
+                case "record": sb.append("[语音]"); break;
+                case "video": sb.append("[视频]"); break;
+                case "face": sb.append("[表情]"); break;
+                case "at": sb.append("@").append(d == null ? "" : d.optString("name", "")); break;
+                case "reply": sb.append("回复：").append(d == null ? "" : d.optString("text", "")); break;
+                default: sb.append("[").append(t).append("]"); break;
+            }
+        }
+        String out = sb.toString().trim();
+        if (out.isEmpty()) return "（新消息）";
+        return out.length() > 120 ? out.substring(0, 120) + "…" : out;
+    }
+
+    // ---------- 已读 / 未读 ----------
+    private File readMarksFile() { return new File(dataDir, "read-marks.json"); }
+    private File recalledFile() { return new File(dataDir, "recalled.json"); }
+
+    private void loadReadMarks() {
+        try {
+            JSONObject j = new JSONObject(new String(java.nio.file.Files.readAllBytes(readMarksFile().toPath()), StandardCharsets.UTF_8));
+            java.util.Iterator<String> it = j.keys();
+            while (it.hasNext()) { String k = it.next(); long v = j.optLong(k, 0); if (v > 0) readMarks.put(k, v); }
+        } catch (Exception ignore) { }
+    }
+
+    private void saveReadMarks() {
+        J j = new J();
+        for (Map.Entry<String, Long> e : readMarks.entrySet()) j.put(e.getKey(), e.getValue());
+        try { java.nio.file.Files.write(readMarksFile().toPath(), j.toString().getBytes(StandardCharsets.UTF_8)); }
+        catch (Exception e) { listener.log("已读标记保存失败：" + e.getMessage(), "warn"); }
+    }
+
+    private void loadRecalled() {
+        try {
+            JSONObject j = new JSONObject(new String(java.nio.file.Files.readAllBytes(recalledFile().toPath()), StandardCharsets.UTF_8));
+            java.util.Iterator<String> it = j.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                JSONArray arr = j.optJSONArray(k);
+                Set<String> s = new HashSet<>();
+                if (arr != null) for (int i = 0; i < arr.length(); i++) s.add(String.valueOf(arr.opt(i)));
+                if (!s.isEmpty()) recalled.put(k, s);
+            }
+        } catch (Exception ignore) { }
+    }
+
+    private void saveRecalled() {
+        J j = new J();
+        for (Map.Entry<String, Set<String>> e : recalled.entrySet()) {
+            JSONArray arr = new JSONArray();
+            for (String id : e.getValue()) arr.put(id);
+            j.put(e.getKey(), arr);
+        }
+        try { java.nio.file.Files.write(recalledFile().toPath(), j.toString().getBytes(StandardCharsets.UTF_8)); }
+        catch (Exception e) { listener.log("撤回标记保存失败：" + e.getMessage(), "warn"); }
+    }
+
+    // ---------- 已下载登记（回答"下没下过"） ----------
+    private File downloadsDoneFile() { return new File(dataDir, "downloads-done.json"); }
+
+    private void loadDownloadsDone() {
+        try {
+            JSONObject j = new JSONObject(new String(java.nio.file.Files.readAllBytes(downloadsDoneFile().toPath()), StandardCharsets.UTF_8));
+            java.util.Iterator<String> it = j.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                JSONObject v = j.optJSONObject(k);
+                if (v != null) downloadsDone.put(k, v);
+            }
+        } catch (Exception ignore) { }
+    }
+
+    private void saveDownloadsDone() {
+        J j = new J();
+        for (Map.Entry<String, JSONObject> e : downloadsDone.entrySet()) j.put(e.getKey(), e.getValue());
+        try { java.nio.file.Files.write(downloadsDoneFile().toPath(), j.toString().getBytes(StandardCharsets.UTF_8)); }
+        catch (Exception e) { listener.log("下载登记保存失败：" + e.getMessage(), "warn"); }
+    }
+
+    /** 历史消息统一标注：已读状态 + 撤回标记 + 是否仍未送达（撤回按钮的显示依据）。 */
+    private JSONObject annotate(String chatKey, JSONObject r) {
+        if (r == null) return r;
+        try {
+            if (r.optBoolean("self_sent", false) && chatKey.matches("^p[0-9]+$")) {
+                r.put("read", r.optLong("time", 0) <= readMarks.getOrDefault(chatKey, 0L));
+                if (!r.optBoolean("recalled", false)) {
+                    r.put("queued", link.isPending(chatKey.substring(1), r.optString("message_id", "")));
+                }
+            }
+            Set<String> s = recalled.get(chatKey);
+            if (s != null && s.contains(String.valueOf(r.optString("message_id", "")))) r.put("recalled", true);
+            // 文件卡片补上"已保存"信息（下载登记里有就带上，避免"不知道下没下过"）
+            JSONArray segs = r.optJSONArray("message");
+            if (segs != null) {
+                boolean changed = false;
+                for (int i = 0; i < segs.length(); i++) {
+                    JSONObject seg = segs.optJSONObject(i);
+                    if (seg == null || !"file".equals(seg.optString("type", ""))) continue;
+                    JSONObject d = seg.optJSONObject("data");
+                    if (d == null || d.has("downloaded")) continue;
+                    JSONObject done = downloadsDone.get(d.optString("file_id", ""));
+                    if (done == null) continue;
+                    d.put("downloaded", true).put("where", done.optString("where", "")).put("dpath", done.optString("path", ""));
+                    changed = true;
+                }
+                if (changed) r.put("message", segs);
+            }
+        } catch (Throwable ignore) { }
+        return r;
+    }
+
+    /** 打开私聊会话时调用：告诉对方「我看到这里了」。离线挂起，对方上线补发。 */
+    private void sendReadReceipt(String chatKey) {
+        if (chatKey == null || !chatKey.matches("^p[0-9]+$")) return;
+        String uid = chatKey.substring(1);
+        if (findFriendByStringId(uid) == null) return;
+        long ts = System.currentTimeMillis() / 1000;
+        if (readSent.getOrDefault(chatKey, 0L) >= ts) return; // 同一秒内重复触发不必重发
+        if (link.sendRead(uid, ts)) { readSent.put(chatKey, ts); readPending.remove(chatKey); }
+        else readPending.put(chatKey, ts);
+    }
+
+    private void flushReadPending(String chatKey) {
+        Long ts = readPending.get(chatKey);
+        if (ts == null || chatKey == null || !chatKey.matches("^p[0-9]+$")) return;
+        if (link.sendRead(chatKey.substring(1), ts)) { readPending.remove(chatKey); readSent.put(chatKey, ts); }
+    }
+
+    /** 对方读了：更新标记并通知界面（界面只改自己发的消息）。 */
+    private void onPeerRead(String accountId, long ts) {
+        if (ts <= 0) return;
+        String key = "p" + accountId;
+        Long cur = readMarks.get(key);
+        if (cur != null && ts <= cur) return;
+        readMarks.put(key, ts);
+        saveReadMarks();
+        broadcast(new J().put("type", "read").put("chatKey", key).put("upTo", ts));
+    }
+
+    /** 保存聊天图片（灯箱里的"保存图片"）：base64 解码 → 公共下载目录。 */
+    private JSONObject saveImage(JSONObject p) throws Exception {
+        String dataUrl = p.optString("dataUrl", "");
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$").matcher(dataUrl);
+        if (!m.find()) throw new Exception("不是有效的图片数据");
+        String ext = m.group(1).toLowerCase();
+        if (ext.equals("jpeg")) ext = "jpg"; else ext = ext.split("\\+")[0];
+        byte[] buf = android.util.Base64.decode(m.group(2), android.util.Base64.DEFAULT);
+        if (buf.length == 0) throw new Exception("图片数据为空");
+        // 图片统一按精确时间命名：IMG_20261127-201447-123.png（含毫秒，避免同秒重名）
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
+                .format(new java.util.Date());
+        String base = "IMG_" + stamp;
+        if (!base.toLowerCase().matches(".*\\.[a-z0-9]{2,5}")) base = base + "." + ext;
+        File tmp = new File(downloadsDir, "img-" + System.currentTimeMillis() + "-" + base);
+        try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(buf); }
+        String[] pub = publishDownload(tmp, base);
+        String where = pub == null ? tmp.getAbsolutePath() : pub[0];
+        if (pub != null && !pub[1].equals(tmp.getAbsolutePath())) tmp.delete();
+        return new J().put("where", where).put("size", buf.length);
+    }
+
+    // ---------- 撤回（目前只支持"还没发出去"的消息） ----------
+    private JSONObject recallMessage(JSONObject p) throws Exception {
+        String chatKey = p.optString("chatKey", "");
+        String mid = p.optString("messageId", "");
+        if (!chatKey.matches("^[pg][0-9]+$")) throw new Exception("非法会话");
+        JSONObject rec = store.findById(chatKey, mid);
+        if (rec == null) throw new Exception("消息不存在");
+        if (!rec.optBoolean("self_sent", false)) throw new Exception("只能撤回自己发的消息");
+        Set<String> s = recalled.get(chatKey);
+        if (s != null && s.contains(mid)) return new J().put("ok", true).put("cancelled", true);
+        String uid = chatKey.substring(1);
+        // 唯一准许条件：还在发件箱里（一次都没发出去）
+        if (!link.isQueued(uid, mid)) throw new Exception("消息已发出，暂不支持撤回");
+        link.cancelQueued(uid, mid);
+        recalled.computeIfAbsent(chatKey, k -> new HashSet<>()).add(mid);
+        saveRecalled();
+        broadcast(new J().put("type", "recalled").put("chatKey", chatKey).put("messageId", mid));
+        return new J().put("ok", true).put("cancelled", true);
     }
 
     /** 对方资料自报：更新联系人昵称/头像（备注优先，不被覆盖）。 */

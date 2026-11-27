@@ -12,8 +12,8 @@ android {
         // targetSdk 28：Android 10+ 只允许 targetSdk<29 的应用执行私有目录下的可执行文件
         // （内置穿透程序 openp2p 需要以进程方式运行，Termux 等同类应用都用这个办法）
         targetSdk 28
-        versionCode 11
-        versionName "0.6.0-pre1"
+        versionCode 26
+        versionName "0.6.2"
     }
 
     signingConfigs {
@@ -51,6 +51,19 @@ android {
         resources.excludes += ['META-INF/INDEX.LIST', 'META-INF/io.netty.versions.properties']
     }
 }
+
+// 同步电脑端前端（E:\2026-11-26-20-49-26\snow-chat\public）到安卓 assets，
+// 每次 assemble 前自动执行——避免"APK 里还带着旧界面"的漂移。
+// 源目录不存在时跳过（在别的机器上只构建安卓侧也不会挂）。
+def uiSrc = file('../../snow-chat/public')   // app/ → arktalk-android/ → 工作区根/snow-chat/public
+def uiDst = file('src/main/assets/www')
+tasks.register('syncUi', Copy) {
+    onlyIf { uiSrc.exists() }
+    from(uiSrc) { include 'app.js', 'index.html', 'style.css' }
+    into uiDst
+}
+// 挂到 preBuild：保证任何 assemble 变体都先同步前端再合并 assets
+preBuild.dependsOn 'syncUi'
 
 dependencies {
     implementation 'org.java-websocket:Java-WebSocket:1.5.7'
