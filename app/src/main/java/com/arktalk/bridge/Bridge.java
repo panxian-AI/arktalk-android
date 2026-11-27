@@ -201,31 +201,28 @@ public class Bridge extends NanoWSD {
                 J cfg = new J().put("network", network).put("apps", apps);
                 writeFile(new File(workDir, "config.json"), cfg.toString().getBytes(StandardCharsets.UTF_8));
                 stopRelay();
-                // OpenP2P 启动时 os.Chdir(os.Args[0] 所在目录)——配置文件必须和可执行文件同目录。
-                // jniLibs 目录只读，所以在可写目录建一个指向 libopenp2p.so 的符号链接，
-                // 链接所在目录即成为它的工作目录（内核按真实文件校验执行权限，不违反 W^X）。
-                File workLink = new File(workDir, "openp2p-bin");
-                File realExe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libopenp2p.so");
-                if (!realExe.exists()) { op2pStatus = "找不到内置穿透程序（APK 未包含）"; listener.log("OpenP2P：找不到内置穿透程序，穿透未启用", "warn"); return; }
-                if (!workLink.exists()) {
-                    try {
-                        java.nio.file.Files.createSymbolicLink(workLink.toPath(), realExe.toPath());
-                    } catch (Throwable t) {
-                        // API < 26 等场景：退回 ln -s
-                        try {
-                            Process ln = Runtime.getRuntime().exec(new String[]{"ln", "-s", realExe.getAbsolutePath(), workLink.getAbsolutePath()});
-                            ln.waitFor();
-                        } catch (Throwable t2) { /* 忽略，下面探测 */ }
-                    }
-                }
-                if (!workLink.exists()) {
-                    op2pStatus = "无法创建穿透程序链接（系统限制）";
-                    listener.log("OpenP2P：无法创建穿透程序链接（符号链接失败），穿透未启用", "warn");
+                // 穿透程序放在 assets 里，首次运行复制到私有目录再执行：
+                // Android 10+ 禁止执行"安装时解压的 lib"以外的可执行文件时，
+                // targetSdk 28 允许执行应用私有目录下的二进制（Termux 同款做法），
+                // 这样也绕开了某些 ROM 对 lib 目录里伪 .so 的拦截（iQOO 实测会闪退）。
+                File realExe = new File(workDir, "openp2p-bin");
+                try {
+                    extractAssetIfNeeded("openp2p/openp2p-arm64", realExe);
+                } catch (Exception e) {
+                    op2pStatus = "释放穿透程序失败：" + e.getMessage();
+                    listener.log("OpenP2P：释放穿透程序失败 " + e.getMessage(), "warn");
                     return;
                 }
+                if (realExe == null || !realExe.exists()) {
+                    op2pStatus = "找不到内置穿透程序（APK 未包含）";
+                    listener.log("OpenP2P：找不到内置穿透程序，穿透未启用", "warn");
+                    return;
+                }
+                //noinspection ResultOfMethodCallIgnored
+                realExe.setExecutable(true, false);
                 // CLI 参数兜底（配置文件万一损坏也不失联）
                 List<String> cmd = new ArrayList<>();
-                cmd.add(workLink.getAbsolutePath());
+                cmd.add(realExe.getAbsolutePath());
                 cmd.add("-node"); cmd.add("arktalk-" + selfId);
                 cmd.add("-token"); cmd.add(String.valueOf(numToken));
                 ProcessBuilder pb = new ProcessBuilder(cmd);
@@ -285,6 +282,17 @@ public class Bridge extends NanoWSD {
             }
             if (!alive) refreshRelay();
         }, 30, 30, TimeUnit.SECONDS);
+    }
+
+    /** 上一次崩溃的堆栈尾巴（MainActivity 写的 crash.log），没有则返回空串。 */
+    private String readCrashTail() {
+        try {
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "crash.log");
+            if (!f.exists()) return "";
+            byte[] all = java.nio.file.Files.readAllBytes(f.toPath());
+            int from = Math.max(0, all.length - 1500);
+            return new String(all, from, all.length - from, StandardCharsets.UTF_8).trim();
+        } catch (Throwable t) { return ""; }
     }
 
     private void stopRelay() {
@@ -363,6 +371,27 @@ public class Bridge extends NanoWSD {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** 把 assets 里的可执行程序释放到私有目录（大小一致则跳过，避免每次重写 10MB）。 */
+    private void extractAssetIfNeeded(String assetPath, File dest) throws Exception {
+        long expected = -1;
+        try (java.io.InputStream probe = ctx.getAssets().openFd(assetPath).createInputStream()) {
+            expected = ctx.getAssets().openFd(assetPath).getLength();
+        } catch (Exception ignore) { /* 压缩存储时无 openFd，直接按内容复制 */ }
+        if (dest.exists() && expected > 0 && dest.length() == expected) return;
+        //noinspection ResultOfMethodCallIgnored
+        dest.getParentFile().mkdirs();
+        try (java.io.InputStream in = ctx.getAssets().open(assetPath);
+             java.io.FileOutputStream out = new java.io.FileOutputStream(dest)) {
+            byte[] buf = new byte[128 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        dest.setReadable(true, false);
+        //noinspection ResultOfMethodCallIgnored
+        dest.setExecutable(true, false);
     }
 
     private Response upload(IHTTPSession session) {
@@ -510,6 +539,7 @@ public class Bridge extends NanoWSD {
                 JSONArray arr = new JSONArray();
                 synchronized (op2pLog) { for (String s : op2pLog) arr.put(s); }
                 j.put("log", arr);
+                j.put("crash", readCrashTail());
                 return j;
             }
             case "set-openp2p-token": return setOpenP2pToken(p);

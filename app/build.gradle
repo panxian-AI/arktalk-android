@@ -9,9 +9,11 @@ android {
     defaultConfig {
         applicationId "com.arktalk.app"
         minSdk 24
-        targetSdk 35
-        versionCode 9
-        versionName "0.5.8"
+        // targetSdk 28：Android 10+ 只允许 targetSdk<29 的应用执行私有目录下的可执行文件
+        // （内置穿透程序 openp2p 需要以进程方式运行，Termux 等同类应用都用这个办法）
+        targetSdk 28
+        versionCode 10
+        versionName "0.5.9"
     }
 
     buildTypes {
@@ -25,10 +27,6 @@ android {
     }
     packagingOptions {
         resources.excludes += ['META-INF/INDEX.LIST', 'META-INF/io.netty.versions.properties']
-        // 必须把 native 库解压成真实文件（extractNativeLibs=true）：
-        // 内置穿透程序 libopenp2p.so 需要从 nativeLibraryDir 作为可执行文件启动，
-        // 默认 useLegacyPackaging=false 时库留在 APK 内部，nativeLibraryDir 里没有文件 → 穿透无法启动
-        jniLibs.useLegacyPackaging = true
     }
 }
 

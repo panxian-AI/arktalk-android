@@ -28,6 +28,7 @@ public class MainActivity extends Activity {
     @SuppressLint("SetJavaScriptEnabled")
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashLogger();
 
         // 前台服务：桥 + P2P 内核持续运行（关界面不断线）
         Intent svc = new Intent(this, BridgeService.class);
@@ -150,6 +151,22 @@ public class MainActivity extends Activity {
     }
 
     /** 沉浸式全屏（sticky）：状态栏/导航栏隐藏，边缘下滑临时呼出。 */
+    /** 崩溃兜底：把未捕获异常写进私有目录 crash.log（下次在「我的账号」诊断面板里能看到）。 */
+    private void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                e.printStackTrace(new java.io.PrintWriter(sw));
+                java.io.File f = new java.io.File(getFilesDir(), "crash.log");
+                java.io.FileOutputStream out = new java.io.FileOutputStream(f, f.length() < 64 * 1024);
+                out.write((new java.util.Date() + " [" + t.getName() + "]\n" + sw + "\n\n").getBytes("UTF-8"));
+                out.close();
+            } catch (Throwable ignore) { /* 记录失败也不能再抛 */ }
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+    }
+
     private void hideSystemBars() {
         View decor = getWindow().getDecorView();
         decor.setSystemUiVisibility(
