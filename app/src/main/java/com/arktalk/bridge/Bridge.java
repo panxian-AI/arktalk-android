@@ -136,6 +136,15 @@ public class Bridge extends NanoWSD {
         } catch (Exception e) {
             throw new java.io.IOException(e.getMessage() == null ? e.toString() : e.getMessage());
         }
+        // 启动即恢复联系人里的连接地址并拨号（自检：不用等发消息才发现连不上）
+        for (int i = 0; i < localFriends.length(); i++) {
+            JSONObject f = localFriends.optJSONObject(i);
+            if (f != null && !f.optString("endpoint", "").isEmpty()) {
+                link.setEndpoint(String.valueOf(f.optLong("user_id")), f.optString("endpoint"));
+            }
+        }
+        // 心跳自检：每 20 秒广播「哪些账号当前能直连」（列表绿/灰点实时刷新）
+        scheduler.scheduleWithFixedDelay(() -> broadcastPeers(), 3, 20, TimeUnit.SECONDS);
         listener.log("界面服务：http://127.0.0.1:" + uiPort + "；P2P 内核：0.0.0.0:" + p2pPort, "info");
     }
 
@@ -344,6 +353,7 @@ public class Bridge extends NanoWSD {
             case "set-profile": return setProfile(p);
             case "add-friend": return addFriend(p);
             case "remove-friend": return removeFriend(p);
+            case "remove-group": return removeGroup(p);
             case "create-group": return createGroup(p);
             case "send-private": return sendPrivate(p);
             case "send-to-group": return sendToGroup(p);
@@ -425,6 +435,23 @@ public class Bridge extends NanoWSD {
         saveLocal();
         broadcastHello();
         return new J().put("removed", before != localFriends.length());
+    }
+
+    /** 删除本地群（仅本机移除；聊天记录保留）。 */
+    private JSONObject removeGroup(JSONObject p) throws Exception {
+        long gid = p.optLong("groupId", -1);
+        int before = localGroups.length();
+        JSONArray kept = new JSONArray();
+        for (int i = 0; i < localGroups.length(); i++) {
+            JSONObject g = localGroups.optJSONObject(i);
+            if (g == null || g.optLong("group_id") == gid) continue;
+            kept.put(g);
+        }
+        for (int i = localGroups.length() - 1; i >= 0; i--) localGroups.remove(i);
+        for (int i = 0; i < kept.length(); i++) localGroups.put(kept.opt(i));
+        saveLocal();
+        broadcastHello();
+        return new J().put("removed", before != localGroups.length());
     }
 
     private JSONObject createGroup(JSONObject p) throws Exception {
