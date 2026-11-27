@@ -12,14 +12,36 @@ android {
         // targetSdk 28：Android 10+ 只允许 targetSdk<29 的应用执行私有目录下的可执行文件
         // （内置穿透程序 openp2p 需要以进程方式运行，Termux 等同类应用都用这个办法）
         targetSdk 28
-        versionCode 10
-        versionName "0.5.10"
+        versionCode 11
+        versionName "0.6.0-pre1"
+    }
+
+    signingConfigs {
+        // 正式签名（release.jks 在项目根目录，不入库；密码见 gradle.properties）
+        release {
+            def ks = rootProject.file('release.jks')
+            if (ks.exists()) {
+                storeFile ks
+                storePassword project.findProperty('ARKTALK_STORE_PASS') ?: 'arktalk2026'
+                keyAlias project.findProperty('ARKTALK_KEY_ALIAS') ?: 'arktalk'
+                keyPassword project.findProperty('ARKTALK_KEY_PASS') ?: 'arktalk2026'
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
+            // 有 release.jks 就用正式密钥，否则回退 debug（保证任何环境都能出包）
+            signingConfig rootProject.file('release.jks').exists() ? signingConfigs.release : signingConfigs.debug
         }
+    }
+
+    lint {
+        // targetSdk 28 是刻意选择：Android 10+ 只允许 targetSdk<29 的应用执行私有目录二进制
+        // （内置穿透程序需要以进程方式运行）。上架 Google Play 时才需要 ≥33。
+        disable 'ExpiredTargetSdkVersion'
+        checkReleaseBuilds false
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

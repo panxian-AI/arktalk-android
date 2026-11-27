@@ -5,3 +5,6 @@ local.properties
 .idea/
 captures/
 .externalNativeBuild/
+release.jks
+gradle.properties
+scripts/.icon-transparent.png
