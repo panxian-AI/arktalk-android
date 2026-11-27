@@ -64,6 +64,8 @@ public class Bridge extends NanoWSD {
 
     private PeerLink link;
     private Process op2pProc;                  // OpenP2P 穿透进程（填了令牌才拉起）
+    private final java.util.ArrayDeque<String> op2pLog = new java.util.ArrayDeque<>(); // 最近输出（诊断用）
+    private volatile String op2pStatus = "未启用";   // 给人看的一句话状态
     private final Set<NanoWSD.WebSocket> uiSockets = new HashSet<>();
     private final Map<String, Integer> unread = new ConcurrentHashMap<>();
     private final Map<String, JSONObject> outFiles = new ConcurrentHashMap<>(); // fileId -> {name,size}
@@ -146,6 +148,7 @@ public class Bridge extends NanoWSD {
             }
         }
         refreshRelay(); // 填了穿透令牌：为每个联系人拉隧道
+        watchRelay();   // 穿透进程守护：崩溃/被系统清掉后自动重启
         // 心跳自检：每 20 秒广播「哪些账号当前能直连」（列表绿/灰点实时刷新）
         scheduler.scheduleWithFixedDelay(() -> broadcastPeers(), 3, 20, TimeUnit.SECONDS);
         listener.log("界面服务：http://127.0.0.1:" + uiPort + "；P2P 内核：0.0.0.0:" + p2pPort, "info");
@@ -163,7 +166,7 @@ public class Bridge extends NanoWSD {
     // ---------- 跨网穿透（OpenP2P，可选） ----------
     /** 令牌变化或联系人变化后重建隧道：每个联系人一条 127.0.0.1:131xx → 对方 3021。 */
     private void refreshRelay() {
-        if (openp2pToken.isEmpty()) { stopRelay(); return; }
+        if (openp2pToken.isEmpty()) { op2pStatus = "未设置令牌"; stopRelay(); return; }
         pool.execute(() -> {
             try {
                 File workDir = new File(dataDir, "openp2p");
@@ -189,6 +192,7 @@ public class Bridge extends NanoWSD {
                 long numToken = 0;
                 try { numToken = Long.parseLong(openp2pToken.trim()); } catch (Exception ignore) { }
                 if (numToken <= 0) {
+                    op2pStatus = "令牌格式无效（必须是纯数字）";
                     listener.log("OpenP2P：令牌无效——必须是 console.openp2p.cn 个人资料里那串数字", "warn");
                     return;
                 }
@@ -202,7 +206,7 @@ public class Bridge extends NanoWSD {
                 // 链接所在目录即成为它的工作目录（内核按真实文件校验执行权限，不违反 W^X）。
                 File workLink = new File(workDir, "openp2p-bin");
                 File realExe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libopenp2p.so");
-                if (!realExe.exists()) { listener.log("OpenP2P：找不到内置穿透程序，穿透未启用", "warn"); return; }
+                if (!realExe.exists()) { op2pStatus = "找不到内置穿透程序（APK 未包含）"; listener.log("OpenP2P：找不到内置穿透程序，穿透未启用", "warn"); return; }
                 if (!workLink.exists()) {
                     try {
                         java.nio.file.Files.createSymbolicLink(workLink.toPath(), realExe.toPath());
@@ -215,6 +219,7 @@ public class Bridge extends NanoWSD {
                     }
                 }
                 if (!workLink.exists()) {
+                    op2pStatus = "无法创建穿透程序链接（系统限制）";
                     listener.log("OpenP2P：无法创建穿透程序链接（符号链接失败），穿透未启用", "warn");
                     return;
                 }
@@ -227,26 +232,64 @@ public class Bridge extends NanoWSD {
                 pb.directory(workDir);
                 pb.redirectErrorStream(true);
                 op2pProc = pb.start();
+                op2pStatus = "已启动，等待登录…";
+                op2pLog.clear();
                 listener.log("OpenP2P：启动穿透（节点 arktalk-" + selfId + "，" + friendIds.size() + " 条隧道）", "info");
                 // 隧道地址加进拨号列表（与局域网地址并存，谁通用谁）
                 for (int i = 0; i < friendIds.size(); i++) {
                     link.setEndpoint(friendIds.get(i), "127.0.0.1:" + (13100 + i));
                 }
-                // 读掉进程输出防止缓冲区塞满（内容只进日志）
+                // 读掉进程输出防止缓冲区塞满，同时保留最近 30 行供界面诊断
                 java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(op2pProc.getInputStream()));
                 String line;
                 while ((line = r.readLine()) != null) {
-                    if (line.trim().isEmpty()) continue;
-                    listener.log("OpenP2P｜" + line.trim().substring(0, Math.min(200, line.trim().length())), "info");
+                    String t = line.trim();
+                    if (t.isEmpty()) continue;
+                    op2pNote(t);
+                    listener.log("OpenP2P｜" + t.substring(0, Math.min(200, t.length())), "info");
                 }
+                op2pStatus = "穿透进程已退出（网络切换或被系统清理，30 秒内自动重启）";
             } catch (Exception e) {
+                op2pStatus = "启动失败：" + e.getMessage();
                 listener.log("OpenP2P 启动失败：" + e.getMessage(), "warn");
             }
         });
     }
 
+    /** 把 openp2p 的一行输出收进诊断环形缓冲，并从关键行提炼状态。 */
+    private void op2pNote(String t) {
+        synchronized (op2pLog) {
+            op2pLog.addLast(t.length() > 200 ? t.substring(0, 200) : t);
+            while (op2pLog.size() > 30) op2pLog.removeFirst();
+        }
+        if (t.matches("(?i).*login ok.*")) {
+            op2pStatus = "已登录，节点 arktalk-" + profile.optLong("accountId");
+        } else if (t.matches("(?i).*peer online.*")) {
+            op2pStatus = "对端节点已上线，隧道已接通";
+        } else if (t.matches("(?i).*peer offline.*")) {
+            if (op2pStatus.startsWith("已登录")) op2pStatus = "已登录，但对端节点离线（对方穿透未运行）";
+        } else if (t.matches("(?i).*(login fail|userNotFound|token.*invalid).*")) {
+            op2pStatus = "登录失败：" + t;
+        }
+    }
+
+    /** 穿透进程守护：进程消失（崩溃/被杀）后自动重启。 */
+    private void watchRelay() {
+        scheduler.scheduleWithFixedDelay(() -> {
+            if (openp2pToken.isEmpty()) return;
+            Process p = op2pProc;
+            boolean alive;
+            if (p == null) alive = false;
+            else {
+                try { p.exitValue(); alive = false; } catch (IllegalThreadStateException e) { alive = true; }
+            }
+            if (!alive) refreshRelay();
+        }, 30, 30, TimeUnit.SECONDS);
+    }
+
     private void stopRelay() {
         if (op2pProc != null) { op2pProc.destroy(); op2pProc = null; }
+        op2pStatus = "未运行";
     }
 
     // ---------- HTTP ----------
@@ -454,6 +497,21 @@ public class Bridge extends NanoWSD {
             case "send-file": return sendFile(p);
             case "download-file": return downloadFile(p);
             case "peers": return new J().put("peers", link.onlineMap());
+            case "relay-status": {
+                J j = new J();
+                Process pr = op2pProc;
+                boolean alive;
+                if (pr == null) alive = false;
+                else { try { pr.exitValue(); alive = false; } catch (IllegalThreadStateException e) { alive = true; } }
+                j.put("tokenSet", !openp2pToken.isEmpty());
+                j.put("running", alive);
+                j.put("node", "arktalk-" + profile.optLong("accountId"));
+                j.put("status", op2pStatus);
+                JSONArray arr = new JSONArray();
+                synchronized (op2pLog) { for (String s : op2pLog) arr.put(s); }
+                j.put("log", arr);
+                return j;
+            }
             case "set-openp2p-token": return setOpenP2pToken(p);
             default: throw new Exception("未知操作：" + name);
         }
