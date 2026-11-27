@@ -11,6 +11,7 @@ package com.arktalk.bridge;
 
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -681,6 +682,12 @@ public class Bridge extends NanoWSD {
             case "recall-message": return recallMessage(p);
             case "save-image": return saveImage(p);
             case "download-file": return downloadFile(p);
+            case "update-check": return updateCheck(p);
+            case "update-prepare": return updatePrepare(p);
+            case "update-apply": return updateApply(p);
+            case "update-skip": return updateSkip(p);
+            case "update-has-backup": return new J().put("ok", hasUpdateBackup());
+            case "update-rollback": return updateRollback(p);
             case "peers": return new J().put("peers", link.onlineMap());
             case "relay-status": {
                 J j = new J();
@@ -1161,6 +1168,177 @@ public class Bridge extends NanoWSD {
             return new J().put("ok", true);
         } catch (Throwable e) {
             throw new Exception("无法打开下载目录：" + e.getMessage());
+        }
+    }
+
+    // ---------- 自动更新（只认 stable.json 里 stable=true 的版本） ----------
+    private static final String UPDATE_URL = "https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json";
+    private static final String APK_NAME = "arktalk-update.apk";
+    private static final String APK_BACKUP = "arktalk-backup.apk";
+
+    private File updateDir() { return new File(ctx.getFilesDir(), "update"); }
+    private int currentVersionCode() {
+        try { return ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionCode; }
+        catch (Throwable e) { return 0; }
+    }
+
+    /** 版本号比较：'0.6.10' > '0.6.2'。返回 1/0/-1。 */
+    private static int cmpVer(String a, String b) {
+        String[] pa = String.valueOf(a == null ? "" : a).replaceAll("(?i)^v", "").split("[.-]");
+        String[] pb = String.valueOf(b == null ? "" : b).replaceAll("(?i)^v", "").split("[.-]");
+        int n = Math.max(pa.length, pb.length);
+        for (int i = 0; i < n; i++) {
+            int x = 0, y = 0;
+            try { x = Integer.parseInt(pa[i]); } catch (Throwable ignore) { }
+            try { y = Integer.parseInt(pb[i]); } catch (Throwable ignore) { }
+            if (x != y) return x > y ? 1 : -1;
+        }
+        return 0;
+    }
+
+    /** 带重定向的 HTTP GET，返回字符串（UTF-8）。 */
+    private String httpGetString(String url) throws Exception {
+        java.net.HttpURLConnection c = null;
+        for (int i = 0; i < 5; i++) {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("User-Agent", "ArkTalk-Updater");
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
+                url = c.getHeaderField("Location");
+                c.disconnect();
+                continue;
+            }
+            if (code != 200) throw new Exception("HTTP " + code);
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192]; int len;
+            while ((len = in.read(buf)) > 0) bos.write(buf, 0, len);
+            in.close();
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8).replaceFirst("^\\uFEFF", "");
+        }
+        throw new Exception("重定向次数过多");
+    }
+
+    private String skipVersion() {
+        try { return new String(java.nio.file.Files.readAllBytes(new File(dataDir, "update-skip.txt").toPath()), StandardCharsets.UTF_8).trim(); }
+        catch (Throwable e) { return ""; }
+    }
+
+    /** 检查公告牌：只有 stable=true 且版本更高才 available。 */
+    private JSONObject updateCheck(JSONObject p) {
+        J j = new J();
+        try {
+            String txt = httpGetString(UPDATE_URL + "?t=" + System.currentTimeMillis());
+            JSONObject info = new JSONObject(txt);
+            String ver = info.optString("version", "");
+            boolean stable = info.optBoolean("stable", false);
+            int vc = info.optInt("versionCode", 0);
+            String cur = android.os.Build.VERSION.RELEASE; // 占位，下面用 versionName 覆盖
+            try { cur = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName; } catch (Throwable ignore) { }
+            boolean available = stable && (cmpVer(ver, cur) > 0 || (vc > 0 && vc > currentVersionCode()));
+            String asset = info.optString("assets", "{}") instanceof String
+                ? new JSONObject(info.optString("assets", "{}")).optString("android", "")
+                : info.optJSONObject("assets") == null ? "" : info.optJSONObject("assets").optString("android", "");
+            j.put("current", cur).put("latest", ver).put("available", available)
+             .put("stable", stable).put("notes", info.optString("notes", ""))
+             .put("published", info.optString("published", "")).put("assetUrl", asset)
+             .put("skipped", ver.equals(skipVersion()))
+             .put("canRollback", hasUpdateBackup());
+            return j;
+        } catch (Throwable e) {
+            j.put("error", "检查失败：" + e.getMessage());
+            return j;
+        }
+    }
+
+    private JSONObject updateSkip(JSONObject p) {
+        try {
+            String v = p.optString("version", "");
+            java.nio.file.Files.write(new File(dataDir, "update-skip.txt").toPath(), v.getBytes(StandardCharsets.UTF_8));
+            return new J().put("ok", true);
+        } catch (Throwable e) { return new J().put("ok", false).put("error", e.getMessage()); }
+    }
+
+    /** 下载新 APK 到 update/，并把当前 APK 备份一份供回退。 */
+    private JSONObject updatePrepare(JSONObject p) {
+        try {
+            JSONObject chk = updateCheck(new J());
+            if (!chk.optBoolean("available", false)) throw new Exception("当前没有可用的正式更新");
+            String url = chk.optString("assetUrl", "");
+            if (url.isEmpty()) throw new Exception("公告牌里没有安卓安装包地址");
+            File dir = updateDir();
+            dir.mkdirs();
+            File dest = new File(dir, APK_NAME);
+            if (dest.exists()) dest.delete();
+            // 备份当前已安装的 APK（回退用）
+            String curPath = ctx.getPackageManager().getApplicationInfo(ctx.getPackageName(), 0).sourceDir;
+            File curApk = new File(curPath);
+            if (curApk.exists()) {
+                java.nio.file.Files.copy(curApk.toPath(), new File(dir, APK_BACKUP).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            // 下载（跟随重定向）
+            java.net.HttpURLConnection c = null;
+            for (int i = 0; i < 5; i++) {
+                c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                c.setConnectTimeout(20000); c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", "ArkTalk-Updater");
+                int code = c.getResponseCode();
+                if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) { url = c.getHeaderField("Location"); c.disconnect(); c = null; continue; }
+                if (code != 200) throw new Exception("下载失败 HTTP " + code);
+                break;
+            }
+            if (c == null) throw new Exception("重定向次数过多");
+            InputStream in = c.getInputStream();
+            OutputStream out = new FileOutputStream(dest);
+            byte[] buf = new byte[16384]; int len; long total = 0;
+            while ((len = in.read(buf)) > 0) { out.write(buf, 0, len); total += len; }
+            out.close(); in.close(); c.disconnect();
+            if (total < 1024 * 100) throw new Exception("安装包过小，可能下载失败");
+            return new J().put("ok", true).put("version", chk.optString("latest")).put("bytes", total);
+        } catch (Throwable e) {
+            return new J().put("ok", false).put("error", "下载失败：" + e.getMessage());
+        }
+    }
+
+    /** 拉起系统安装器安装下载好的 APK。 */
+    private JSONObject updateApply(JSONObject p) {
+        try {
+            File apk = new File(updateDir(), APK_NAME);
+            if (!apk.exists()) throw new Exception("安装包尚未下载");
+            Uri uri = Uri.parse("content://" + ctx.getPackageName() + ".apkprovider/update/" + APK_NAME);
+            // 显式授权给系统安装器（不同厂商包名不同，用 resolveActivity 找到实际处理者）
+            Intent probe = new Intent(Intent.ACTION_VIEW);
+            probe.setDataAndType(uri, "application/vnd.android.package-archive");
+            android.content.pm.ResolveInfo ri = ctx.getPackageManager().resolveActivity(probe, 0);
+            if (ri != null && ri.activityInfo != null) {
+                try { ctx.grantUriPermission(ri.activityInfo.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+                catch (Throwable ignore) { }
+            }
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return new J().put("ok", true);
+        } catch (Throwable e) {
+            return new J().put("ok", false).put("error", "无法安装：" + e.getMessage());
+        }
+    }
+
+    private boolean hasUpdateBackup() { return new File(updateDir(), APK_BACKUP).exists(); }
+
+    /** 回退：安装备份的旧 APK。 */
+    private JSONObject updateRollback(JSONObject p) {
+        try {
+            File bak = new File(updateDir(), APK_BACKUP);
+            if (!bak.exists()) throw new Exception("没有备份的旧版本");
+            File apk = new File(updateDir(), APK_NAME);
+            java.nio.file.Files.copy(bak.toPath(), apk.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return updateApply(new J());
+        } catch (Throwable e) {
+            return new J().put("ok", false).put("error", "回退失败：" + e.getMessage());
         }
     }
 

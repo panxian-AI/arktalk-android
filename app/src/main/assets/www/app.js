@@ -475,12 +475,16 @@ function setFileDone(fid, where, fullPath) {
   document.querySelectorAll(`[data-fstatus="${CSS.escape(String(fid))}"]`).forEach((el) => {
     el.textContent = where ? `已保存：${where}` : '已保存 ✓';
     if (where) el.title = where;
-    if (fullPath && !el.parentElement.querySelector('.loc-btn')) {
-      const b = document.createElement('button');
-      b.className = 'mini loc-btn';
-      b.textContent = '📁 位置';
-      b.dataset.loc = fullPath;
-      el.after(b);
+    if (fullPath) {
+      const card = el.closest('.file-card');
+      if (card) { card.dataset.dpath = fullPath; card.draggable = true; card.title = '拖到桌面/文件夹可直接复制'; }
+      if (!el.parentElement.querySelector('.loc-btn')) {
+        const b = document.createElement('button');
+        b.className = 'mini loc-btn';
+        b.textContent = '📁 位置';
+        b.dataset.loc = fullPath;
+        el.after(b);
+      }
     }
   });
 }
@@ -506,19 +510,25 @@ $('btn-file').onclick = () => {
   }
   $('file-input').click();
 };
-$('file-input').addEventListener('change', async () => {
-  const file = $('file-input').files[0];
-  $('file-input').value = '';
-  if (!file || !activeChat || activeChat.type !== 'private') return;
+/** 把一个本地 File 作为「文件消息」发送（📎 选择 / 拖入都走这里）。 */
+async function sendLocalFile(file) {
+  if (!file || !activeChat || activeChat.type !== 'private') return false;
   try {
     $('send-hint').textContent = `上传中… ${file.name}`;
     const up = await uploadFile(file, (p) => { $('send-hint').textContent = `上传中… ${file.name} ${Math.floor(p * 100)}%`; });
     await rpc('send-file', { userId: Number(activeChat.id), fileId: up.fileId, name: up.name, size: up.size });
     $('send-hint').textContent = '';
+    return true;
   } catch (e) {
     $('send-hint').textContent = `文件发送失败：${e.message}`;
     setTimeout(() => { $('send-hint').textContent = ''; }, 4000);
+    return false;
   }
+}
+$('file-input').addEventListener('change', async () => {
+  const file = $('file-input').files[0];
+  $('file-input').value = '';
+  await sendLocalFile(file);
 });
 $('messages').addEventListener('click', async (e) => {
   const loc = e.target.closest('.loc-btn');
@@ -578,7 +588,7 @@ function renderSegments(segs, mine = false) {
         let src = d.url ?? '';
         if (!src && d.file && String(d.file).startsWith('base64://')) src = `data:image/png;base64,${String(d.file).slice('base64://'.length)}`;
         if (!src) src = d.file ?? '';
-        html += `<img class="image-seg" src="${esc(src)}" loading="lazy">`;
+        html += `<img class="image-seg" src="${esc(src)}" data-dname="${esc(d.name ?? '')}" loading="lazy" draggable="true" title="点击放大 / 拖到桌面保存">`;
         break;
       }
       case 'reply': html += `<div class="reply-quote">回复 ${esc(d.sender_name ?? '')}：${esc(d.text ?? '')}</div>`; break;
@@ -596,7 +606,7 @@ function renderSegments(segs, mine = false) {
         const status = `<span class="file-status" data-fstatus="${esc(fid)}">${d.downloaded ? `已保存：${esc(d.where ?? '')}` : ''}</span>`;
         const dlBtn = mine ? '' : `<button class="mini primary dl-btn" data-dl="${esc(fid)}" data-name="${esc(nm)}" data-size="${esc(d.size ?? 0)}">${d.downloaded ? '重新下载' : '保存'}</button>`;
         const locBtn = d.downloaded && d.dpath ? `<button class="mini loc-btn" data-loc="${esc(d.dpath)}" title="打开文件所在位置">📁 位置</button>` : '';
-        html += `<div class="card-seg file-card">📎 ${esc(nm)}（${sz}）${dlBtn}${locBtn}${status}</div>`;
+        html += `<div class="card-seg file-card" ${d.downloaded && d.dpath ? `data-dpath="${esc(d.dpath)}" draggable="true" title="拖到桌面/文件夹可直接复制"` : ''}>📎 ${esc(nm)}（${sz}）${dlBtn}${locBtn}${status}</div>`;
         break;
       }
       case 'json': case 'ark': html += `<div class="card-seg">[卡片消息]</div>`; break;
@@ -796,13 +806,81 @@ function shrinkImage(file, size) {
     img.src = url;
   });
 }
-$('rail-avatar').onclick = () => {
+/* ---------- 头像 1:1 裁切：选图 → 弹出裁切框（拖动定位 + 滚轮/滑块缩放）→ 确认成正方形 ---------- */
+let cropState = null; // {img, scale, minScale, x, y, size}
+function openAvatarCropper(file) {
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(url);
+    const size = 240;              // 裁切框显示尺寸
+    const minScale = Math.min(size / img.width, size / img.height); // 至少铺满
+    cropState = { img, scale: minScale, minScale, x: 0, y: 0, size };
+    openModal(`<div class="modal-title">裁切头像（1:1）</div>
+      <div class="crop-stage" id="crop-stage"><canvas id="crop-canvas" width="${size}" height="${size}"></canvas></div>
+      <div class="crop-controls">
+        <span>缩放</span>
+        <input type="range" id="crop-zoom" min="${Math.round(minScale * 100)}" max="${Math.round(minScale * 4 * 100)}" value="${Math.round(minScale * 100)}">
+      </div>
+      <div class="pf-hint" style="text-align:center">拖动图片调整位置，滚轮或滑块缩放，确认后保存为正方形头像</div>
+      <div class="modal-actions"><button class="ghost" id="crop-cancel">取消</button><button id="crop-ok">使用这张</button></div>`);
+    const cvs = $('crop-canvas');
+    const ctx = cvs.getContext('2d');
+    const draw = () => {
+      const s = cropState;
+      const w = s.img.width * s.scale, h = s.img.height * s.scale;
+      ctx.clearRect(0, 0, s.size, s.size);
+      ctx.fillStyle = '#eceff4'; ctx.fillRect(0, 0, s.size, s.size);
+      ctx.drawImage(s.img, (s.size - w) / 2 + s.x, (s.size - h) / 2 + s.y, w, h);
+    };
+    // 限制拖动范围：图边缘不能露白
+    const clamp = () => {
+      const s = cropState;
+      const w = s.img.width * s.scale, h = s.img.height * s.scale;
+      const maxX = Math.max(0, (w - s.size) / 2), maxY = Math.max(0, (h - s.size) / 2);
+      s.x = Math.max(-maxX, Math.min(maxX, s.x));
+      s.y = Math.max(-maxY, Math.min(maxY, s.y));
+    };
+    let drag = null;
+    cvs.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY, ox: cropState.x, oy: cropState.y }; cvs.setPointerCapture(e.pointerId); });
+    cvs.addEventListener('pointermove', (e) => { if (!drag) return; cropState.x = drag.ox + e.clientX - drag.x; cropState.y = drag.oy + e.clientY - drag.y; clamp(); draw(); });
+    cvs.addEventListener('pointerup', () => { drag = null; });
+    cvs.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const s = cropState;
+      s.scale = Math.max(s.minScale, Math.min(s.minScale * 4, s.scale * (e.deltaY > 0 ? 0.92 : 1.08)));
+      clamp(); draw();
+      $('crop-zoom').value = Math.round(s.scale * 100);
+    }, { passive: false });
+    $('crop-zoom').oninput = (e) => { cropState.scale = Number(e.target.value) / 100; clamp(); draw(); };
+    $('crop-cancel').onclick = () => { cropState = null; openProfileModal(); };
+    $('crop-ok').onclick = () => {
+      const s = cropState;
+      const out = document.createElement('canvas');
+      out.width = out.height = 256;
+      const octx = out.getContext('2d');
+      const w = s.img.width * s.scale, h = s.img.height * s.scale;
+      octx.fillStyle = '#eceff4'; octx.fillRect(0, 0, 256, 256);
+      octx.drawImage(s.img, (256 - w) / 2 + s.x * (256 / s.size), (256 - h) / 2 + s.y * (256 / s.size), w, h);
+      const dataUrl = out.toDataURL('image/jpeg', 0.88);
+      cropState = null;
+      openProfileModal(dataUrl);
+    };
+    draw();
+  };
+  img.onerror = () => { alert('图片读取失败'); };
+  img.src = url;
+}
+
+$('rail-avatar').onclick = () => openProfileModal();
+/** 打开「我的账号」弹窗；pendingAvatar 为裁切好的头像 data URL（有则预填）。 */
+function openProfileModal(pendingAvatar) {
   modalMode = 'profile';
   openModal(`<div class="modal-title">我的账号</div>
     <div class="profile-row">
-      <img id="pf-avatar" class="avatar" src="${esc(selfInfo?.avatar || localAvatar(selfInfo?.nickname || '?', selfInfo?.accountId))}">
+      <img id="pf-avatar" class="avatar" src="${esc(pendingAvatar || selfInfo?.avatar || localAvatar(selfInfo?.nickname || '?', selfInfo?.accountId))}">
       <div>
-        <button class="mini" id="pf-avatar-btn">更换头像</button>
+        <button class="mini" id="pf-avatar-btn">上传并裁切头像</button>
         <input id="pf-avatar-input" type="file" accept="image/*" hidden>
         <div class="pf-hint">账号 ${esc(selfInfo?.accountId ?? '')}（认设备，不可改）</div>
       </div>
@@ -826,6 +904,18 @@ $('rail-avatar').onclick = () => {
       <div class="diag-head"><span id="pf-dns-dot" class="on-dot off"></span><span id="pf-dns-status">DNS 修复：读取中…</span><button class="mini" id="pf-dns-btn">开启</button></div>
       <div class="pf-hint">有些运营商（如广电物联网卡）会拦截境外 DNS，穿透程序只会卡在「等待登录…」。开启后只接管公共 DNS 的 53 端口查询、改用本机运营商 DNS，不影响其它上网流量。</div>
     </div>` : ''}
+    <div class="modal-sub">软件更新（只有被标记为「正式稳定版」的版本才会提示）</div>
+    <div class="update-box" id="pf-update-box">
+      <div class="update-line"><span id="pf-update-status">检查中…</span><button class="mini" id="pf-update-check">重新检查</button></div>
+      <div class="update-notes" id="pf-update-notes" hidden></div>
+      <div class="update-actions" id="pf-update-actions" hidden>
+        <button class="mini primary" id="pf-update-do">下载并安装</button>
+        <button class="mini" id="pf-update-later">跳过此版</button>
+      </div>
+      <div class="update-actions" id="pf-update-rollback-box" hidden>
+        <button class="mini" id="pf-update-rollback">回退到上一个版本</button>
+      </div>
+    </div>
     <div class="form-err" id="pf-err" hidden></div>
     <div class="modal-actions"><button class="ghost" id="pf-cancel">取消</button><button id="pf-ok">保存</button></div>`);
   $('pf-cancel').onclick = closeModal;
@@ -920,7 +1010,7 @@ $('rail-avatar').onclick = () => {
   }
   $('pf-avatar-input').addEventListener('change', () => {
     const file = $('pf-avatar-input').files[0];
-    if (file) shrinkImage(file, 128).then((u) => { $('pf-avatar').src = u; }).catch(() => {});
+    if (file) openAvatarCropper(file);
   });
   $('pf-ok').onclick = async () => {
     const err = $('pf-err');
@@ -933,6 +1023,67 @@ $('rail-avatar').onclick = () => {
     } catch (e) { err.textContent = e.message; err.hidden = false; }
     $('pf-ok').disabled = false;
   };
+  // ---------- 软件更新（两端统一入口：PC 走 arkDesktop，安卓走桥 RPC） ----------
+  const upd = {
+    check: () => (window.arkDesktop?.isElectron ? window.arkDesktop.updateCheck() : rpc('update-check')),
+    prepare: () => (window.arkDesktop?.isElectron ? window.arkDesktop.updatePrepare() : rpc('update-prepare')),
+    apply: () => (window.arkDesktop?.isElectron ? window.arkDesktop.updateApply() : rpc('update-apply')),
+    skip: (v) => (window.arkDesktop?.isElectron ? window.arkDesktop.updateSkip(v) : rpc('update-skip', { version: v })),
+    rollback: () => (window.arkDesktop?.isElectron ? window.arkDesktop.updateRollback() : rpc('update-rollback'))
+  };
+  const renderUpdate = async () => {
+    const st = $('pf-update-status'), box = $('pf-update-box');
+    if (!st || !box) return;
+    try {
+      const r = await upd.check();
+      if (r.error) { st.textContent = `检查失败：${r.error}`; return; }
+      if (r.dev) { st.textContent = '当前为开发模式（发行版才有自动更新）'; return; }
+      if (r.available && !r.skipped) {
+        st.textContent = `✅ 有正式更新：${r.current} → ${r.latest}${r.published ? `（${r.published}）` : ''}`;
+        const notes = $('pf-update-notes');
+        if (r.notes) { notes.textContent = r.notes; notes.hidden = false; }
+        $('pf-update-actions').hidden = false;
+        $('pf-update-do').onclick = async () => {
+          const btn = $('pf-update-do');
+          btn.disabled = true; btn.textContent = '下载中…';
+          try {
+            const p = await upd.prepare();
+            if (p?.ok === false) throw new Error(p.error);
+            btn.textContent = '安装并重启…';
+            const a = await upd.apply();
+            if (a?.ok === false) throw new Error(a.error);
+          } catch (e) { st.textContent = `更新失败：${e.message}`; btn.disabled = false; btn.textContent = '下载并安装'; }
+        };
+        $('pf-update-later').onclick = async () => { await upd.skip(r.latest); $('pf-update-actions').hidden = true; st.textContent = `已跳过 ${r.latest}（需要时点「重新检查」）`; };
+      } else if (r.available && r.skipped) {
+        st.textContent = `有新版本 ${r.latest}（你已选择跳过）`;
+        $('pf-update-actions').hidden = false;
+        $('pf-update-later').textContent = '取消跳过';
+        $('pf-update-later').onclick = async () => { await upd.skip(''); location.reload(); };
+        $('pf-update-do').onclick = async () => {
+          const btn = $('pf-update-do'); btn.disabled = true; btn.textContent = '下载中…';
+          try { const p = await upd.prepare(); if (p?.ok === false) throw new Error(p.error); btn.textContent = '安装并重启…'; const a = await upd.apply(); if (a?.ok === false) throw new Error(a.error); }
+          catch (e) { st.textContent = `更新失败：${e.message}`; btn.disabled = false; btn.textContent = '下载并安装'; }
+        };
+      } else {
+        st.textContent = `✅ 已是最新正式版（${r.current || '?'}）`;
+      }
+      // 回退入口（PC 有备份 / 安卓有备份的 APK 时显示）
+      const canRollback = window.arkNative
+        ? (await rpc('update-has-backup').catch(() => ({ ok: false }))).ok
+        : !!r.canRollback;
+      if (canRollback) {
+        $('pf-update-rollback-box').hidden = false;
+        $('pf-update-rollback').onclick = async () => {
+          try { const a = await upd.rollback(); if (a?.ok === false) throw new Error(a.error); }
+          catch (e) { st.textContent = `回退失败：${e.message}`; }
+        };
+      }
+    } catch (e) { st.textContent = `检查失败：${e.message}`; }
+  };
+  $('pf-update-check').onclick = renderUpdate;
+  renderUpdate();
+
   setTimeout(() => $('pf-nick').focus(), 0);
 };
 
@@ -1114,10 +1265,9 @@ $('btn-image').onclick = () => {
   }
   $('image-input').click();
 };
-$('image-input').addEventListener('change', async () => {
-  const file = $('image-input').files[0];
-  if (!file || !activeChat) return;
-  $('image-input').value = '';
+/** 把一个本地图片 File 作为「图片消息」发送（🖼️ 选择 / 拖入都走这里）。 */
+async function sendLocalImage(file) {
+  if (!file || !activeChat) return false;
   try {
     let dataUrl, isOriginal = false;
     if (sendOriginal && file.size <= 25 * 1024 * 1024) {
@@ -1131,10 +1281,17 @@ $('image-input').addEventListener('change', async () => {
       dataUrl = await compressImage(file, 1280);
     }
     await sendSeg({ type: 'image', data: { url: dataUrl, ...(isOriginal ? { original: true } : {}) } }, '图片发送中…');
+    return true;
   } catch (e) {
     $('send-hint').textContent = `图片发送失败：${e.message}`;
     setTimeout(() => { $('send-hint').textContent = ''; }, 4000);
+    return false;
   }
+}
+$('image-input').addEventListener('change', async () => {
+  const file = $('image-input').files[0];
+  $('image-input').value = '';
+  await sendLocalImage(file);
 });
 
 /* ---------- 图片灯箱：点聊天里的图片放大看 + 一键保存 ---------- */
@@ -1263,10 +1420,92 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && recState) { e.preventDefault(); stopRecording(true); }
 });
 
+/* ---------- 桌面端：拖出复制 + 拖入发送（带二次确认） ---------- */
+// 拖出：图片/已下载文件 → 系统原生文件（可拖进桌面、资源管理器、其它程序）
+document.addEventListener('dragstart', (e) => {
+  const desk = window.arkDesktop;
+  if (!desk?.isElectron) return;
+  const img = e.target.closest?.('.image-seg');
+  const card = e.target.closest?.('.file-card');
+  let payload = null;
+  if (img?.src) {
+    payload = { dataUrl: img.src, name: img.dataset.dname || '' };
+  } else if (card?.dataset.dpath) {
+    payload = { filePath: card.dataset.dpath };
+  }
+  if (!payload) return;
+  const res = desk.dragOut(payload);
+  if (res?.ok === false) {
+    e.preventDefault();
+    $('send-hint').textContent = `拖拽失败：${res.error}`;
+    setTimeout(() => { $('send-hint').textContent = ''; }, 4000);
+  }
+});
+// 拖入：只接受文件；松手弹二次确认框，确认后才发送
+let dragDepth = 0;
+const hasFiles = (e) => !!e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files');
+document.addEventListener('dragenter', (e) => {
+  if (!hasFiles(e) || window.arkNative) return;
+  e.preventDefault();
+  dragDepth++;
+  $('drop-overlay').hidden = false;
+});
+document.addEventListener('dragover', (e) => {
+  if (!hasFiles(e) || window.arkNative) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+document.addEventListener('dragleave', (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $('drop-overlay').hidden = true;
+});
+document.addEventListener('drop', async (e) => {
+  if (!hasFiles(e) || window.arkNative) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $('drop-overlay').hidden = true;
+  const files = Array.from(e.dataTransfer?.files ?? []);
+  if (!files.length) return;
+  if (!activeChat) { $('send-hint').textContent = '请先选择一个会话再拖入文件'; setTimeout(() => { $('send-hint').textContent = ''; }, 3000); return; }
+  if (activeChat.type !== 'private') { $('send-hint').textContent = '文件/图片拖拽发送暂只支持私聊'; setTimeout(() => { $('send-hint').textContent = ''; }, 3000); return; }
+  pendingDropFiles = files;
+  $('dc-target').textContent = `发送给：${activeChat.name ?? `账号 ${activeChat.id}`}`;
+  const list = $('dc-list');
+  list.innerHTML = '';
+  for (const f of files) {
+    const row = document.createElement('div');
+    row.className = 'dc-row';
+    row.innerHTML = `<span class="dc-fname"></span><span class="dc-fsize">${fmtSize(f.size)}</span>`;
+    row.querySelector('.dc-fname').textContent = (f.type.startsWith('image/') ? '🖼️ ' : '📎 ') + f.name;
+    list.appendChild(row);
+  }
+  $('drop-confirm').hidden = false;
+});
+let pendingDropFiles = [];
+function closeDropConfirm() { $('drop-confirm').hidden = true; pendingDropFiles = []; $('dc-asfile').checked = false; }
+$('dc-cancel').onclick = closeDropConfirm;
+$('drop-confirm').addEventListener('click', (e) => { if (e.target === $('drop-confirm')) closeDropConfirm(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('drop-confirm').hidden) closeDropConfirm(); });
+$('dc-ok').onclick = async () => {
+  const files = pendingDropFiles.slice();
+  const asFile = $('dc-asfile').checked;
+  closeDropConfirm();
+  let ok = 0;
+  for (const f of files) {
+    const sent = !asFile && f.type.startsWith('image/') ? await sendLocalImage(f) : await sendLocalFile(f);
+    if (sent) ok++;
+  }
+  if (ok) { $('send-hint').textContent = `已发送 ${ok} 个文件`; setTimeout(() => { $('send-hint').textContent = ''; }, 2500); }
+};
+
 // 安卓原生壳用：点通知后直接进入对应会话
 window.arkOpenChat = (id) => {
   const key = 'p' + String(id);
   try { openChat(key); } catch { /* 联系人还没加载完就忽略 */ }
 };
+
+// 托盘「检查更新」→ 打开我的账号弹窗（更新区在里面）
+window.arkDesktop?.onOpenUpdate?.(() => { try { openProfileModal(); } catch { /* ignore */ } });
 
 boot();
