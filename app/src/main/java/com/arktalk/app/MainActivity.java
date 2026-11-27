@@ -96,6 +96,18 @@ public class MainActivity extends Activity {
         }, "arktalk-first-load").start();
         // 麦克风运行时权限（语音消息用）
         requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 7);
+        // Android 13+ 通知运行时权限：不授权就看不到"后台运行中"常驻通知
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 8);
+        }
+        // 请求电池优化白名单：防止系统杀后台服务（收不到消息的常见元凶）
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName())));
+            }
+        } catch (Exception ignore) { }
     }
 
     /** 探测本机桥是否就绪（必须在工作线程调用）。 */

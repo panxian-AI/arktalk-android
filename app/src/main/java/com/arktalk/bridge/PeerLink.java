@@ -56,6 +56,7 @@ public class PeerLink {
         String side;      // inbound / outbound
         volatile String peerId;
         volatile String remoteIp; // 入站来源 IP（自动学习对端最新地址用）
+        volatile String dialTarget; // 出站拨号的目标账号（拨号失败时安排重试用）
         final List<JSONObject> pendingAck = new ArrayList<>();
     }
 
@@ -85,6 +86,13 @@ public class PeerLink {
         server = new WsServer(new InetSocketAddress("0.0.0.0", port));
         server.setConnectionLostTimeout(30);
         server.start();
+        // 周期自愈：每 15s 扫一遍已知地址，没连上的自动补拨——对方后上线也能自动恢复在线
+        scheduler.scheduleWithFixedDelay(() -> {
+            if (stopped) return;
+            for (String id : endpoints.keySet()) {
+                if (!peers.containsKey(id)) dial(id);
+            }
+        }, 10, 15, TimeUnit.SECONDS);
         listener.log("P2P 内核：监听 0.0.0.0:" + port, "info");
     }
 
@@ -295,8 +303,9 @@ public class PeerLink {
         }
     }
 
-    /** 学习到的对端地址（入站来源 IP + 对端 P2P 端口）。已存在返回 null。 */
+    /** 学习到的对端地址（入站来源 IP + 对端 P2P 端口）。已存在返回 null。回环地址（OpenP2P 隧道来源）不学。 */
     private String learnEndpoint(String peerId, String ip) {
+        if (ip.startsWith("127.") || ip.equals("::1")) return null;
         List<String> cur = endpoints.computeIfAbsent(peerId, k -> new ArrayList<>());
         String knownPort = null;
         synchronized (cur) {
@@ -322,7 +331,14 @@ public class PeerLink {
 
     private void closed(WebSocket ws) {
         Conn c = conns.remove(ws);
-        if (c == null || c.peerId == null) return;
+        if (c == null) return;
+        if (c.peerId == null) {
+            // 拨号失败（没收到 hello 就断了）：必须安排重试，否则一次失败就永远显示离线
+            if (c.dialTarget != null && !stopped && !peers.containsKey(c.dialTarget)) {
+                scheduleRetry(c.dialTarget);
+            }
+            return;
+        }
         String id = c.peerId;
         WebSocket cur = peers.get(id);
         if (cur == ws) {
@@ -368,6 +384,8 @@ public class PeerLink {
             }
         };
         setup(client, "outbound");
+        Conn dc = conns.get(client);
+        if (dc != null) dc.dialTarget = accountId;
         client.connect();
     }
 
@@ -376,7 +394,7 @@ public class PeerLink {
         ScheduledFuture<?> f = scheduler.schedule(() -> {
             retries.remove(accountId);
             if (!peers.containsKey(accountId)) dial(accountId);
-        }, 2, TimeUnit.SECONDS);
+        }, 5, TimeUnit.SECONDS);
         retries.put(accountId, f);
     }
 

@@ -60,8 +60,10 @@ public class Bridge extends NanoWSD {
     public J profile;                          // {accountId, nickname, avatar}
     public final JSONArray localFriends = new JSONArray();
     public final JSONArray localGroups = new JSONArray();
+    public String openp2pToken = "";           // 跨网穿透令牌（两台设备填同一个即可互通）
 
     private PeerLink link;
+    private Process op2pProc;                  // OpenP2P 穿透进程（填了令牌才拉起）
     private final Set<NanoWSD.WebSocket> uiSockets = new HashSet<>();
     private final Map<String, Integer> unread = new ConcurrentHashMap<>();
     private final Map<String, JSONObject> outFiles = new ConcurrentHashMap<>(); // fileId -> {name,size}
@@ -143,6 +145,7 @@ public class Bridge extends NanoWSD {
                 link.setEndpoint(String.valueOf(f.optLong("user_id")), f.optString("endpoint"));
             }
         }
+        refreshRelay(); // 填了穿透令牌：为每个联系人拉隧道
         // 心跳自检：每 20 秒广播「哪些账号当前能直连」（列表绿/灰点实时刷新）
         scheduler.scheduleWithFixedDelay(() -> broadcastPeers(), 3, 20, TimeUnit.SECONDS);
         listener.log("界面服务：http://127.0.0.1:" + uiPort + "；P2P 内核：0.0.0.0:" + p2pPort, "info");
@@ -151,9 +154,67 @@ public class Bridge extends NanoWSD {
     public void stop() {
         scheduler.shutdownNow();
         pool.shutdownNow();
+        stopRelay();
         store.close();
         link.stop();
         super.stop();
+    }
+
+    // ---------- 跨网穿透（OpenP2P，可选） ----------
+    /** 令牌变化或联系人变化后重建隧道：每个联系人一条 127.0.0.1:131xx → 对方 3021。 */
+    private void refreshRelay() {
+        if (openp2pToken.isEmpty()) { stopRelay(); return; }
+        pool.execute(() -> {
+            try {
+                File workDir = new File(dataDir, "openp2p");
+                //noinspection ResultOfMethodCallIgnored
+                workDir.mkdirs();
+                long selfId = profile.optLong("accountId");
+                org.json.JSONArray apps = new org.json.JSONArray();
+                List<String> friendIds = new ArrayList<>();
+                for (int i = 0; i < localFriends.length(); i++) {
+                    JSONObject f = localFriends.optJSONObject(i);
+                    if (f == null) continue;
+                    long uid = f.optLong("user_id");
+                    friendIds.add(String.valueOf(uid));
+                    J app = new J();
+                    app.put("AppName", "arktalk-f" + uid).put("Protocol", "tcp")
+                       .put("SrcPort", 13100 + i).put("PeerNode", "arktalk-" + uid)
+                       .put("DstPort", p2pPort).put("DstHost", "localhost");
+                    apps.put(app);
+                }
+                J network = new J();
+                network.put("Node", "arktalk-" + selfId).put("Token", openp2pToken)
+                       .put("ShareBandwidth", 10).put("ServerHost", "api.openp2p.cn").put("ServerPort", 27183);
+                J cfg = new J().put("network", network).put("apps", apps);
+                writeFile(new File(workDir, "config.json"), cfg.toString().getBytes(StandardCharsets.UTF_8));
+                stopRelay();
+                File exe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libopenp2p.so");
+                if (!exe.exists()) { listener.log("OpenP2P：找不到内置穿透程序，穿透未启用", "warn"); return; }
+                ProcessBuilder pb = new ProcessBuilder(exe.getAbsolutePath());
+                pb.directory(workDir);
+                pb.redirectErrorStream(true);
+                op2pProc = pb.start();
+                listener.log("OpenP2P：启动穿透（节点 arktalk-" + selfId + "，" + friendIds.size() + " 条隧道）", "info");
+                // 隧道地址加进拨号列表（与局域网地址并存，谁通用谁）
+                for (int i = 0; i < friendIds.size(); i++) {
+                    link.setEndpoint(friendIds.get(i), "127.0.0.1:" + (13100 + i));
+                }
+                // 读掉进程输出防止缓冲区塞满（内容只进日志）
+                java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(op2pProc.getInputStream()));
+                String line;
+                while ((line = r.readLine()) != null) {
+                    if (line.trim().isEmpty()) continue;
+                    listener.log("OpenP2P｜" + line.trim().substring(0, Math.min(200, line.trim().length())), "info");
+                }
+            } catch (Exception e) {
+                listener.log("OpenP2P 启动失败：" + e.getMessage(), "warn");
+            }
+        });
+    }
+
+    private void stopRelay() {
+        if (op2pProc != null) { op2pProc.destroy(); op2pProc = null; }
     }
 
     // ---------- HTTP ----------
@@ -174,6 +235,7 @@ public class Bridge extends NanoWSD {
                 }
             } catch (Exception ignore) { }
             cfg.put("lanAddrs", lan);
+            cfg.put("op2pTokenSet", !openp2pToken.isEmpty());
             return newFixedLengthResponse(Response.Status.OK, "application/json", cfg.toString());
         }
         if ("/api/upload".equals(uri) && Method.POST.equals(session.getMethod())) {
@@ -360,8 +422,17 @@ public class Bridge extends NanoWSD {
             case "send-file": return sendFile(p);
             case "download-file": return downloadFile(p);
             case "peers": return new J().put("peers", link.onlineMap());
+            case "set-openp2p-token": return setOpenP2pToken(p);
             default: throw new Exception("未知操作：" + name);
         }
+    }
+
+    private JSONObject setOpenP2pToken(JSONObject p) {
+        openp2pToken = p == null ? "" : p.optString("token", "").trim();
+        saveLocal();
+        refreshRelay();
+        listener.log(openp2pToken.isEmpty() ? "跨网穿透已停用" : "跨网穿透已启用", "info");
+        return new J().put("enabled", !openp2pToken.isEmpty());
     }
 
     private JSONObject setProfile(JSONObject p) {
@@ -404,6 +475,7 @@ public class Bridge extends NanoWSD {
         }
         saveLocal();
         broadcastHello();
+        refreshRelay(); // 联系人变化 → 重建穿透隧道
         return new J().put("added", added).put("user_id", uid);
     }
 
@@ -434,6 +506,7 @@ public class Bridge extends NanoWSD {
         }
         saveLocal();
         broadcastHello();
+        refreshRelay();
         return new J().put("removed", before != localFriends.length());
     }
 
@@ -770,6 +843,7 @@ public class Bridge extends NanoWSD {
             JSONArray groups = j.optJSONArray("localGroups");
             if (friends != null) for (int i = 0; i < friends.length(); i++) localFriends.put(friends.get(i));
             if (groups != null) for (int i = 0; i < groups.length(); i++) localGroups.put(groups.get(i));
+            openp2pToken = j.optString("openp2pToken", "");
         } catch (Exception ignore) { }
         if (profile == null) {
             // 账号认设备：首次运行自动生成本机账号 ID，无需注册
@@ -781,7 +855,8 @@ public class Bridge extends NanoWSD {
 
     private void saveLocal() {
         try {
-            J j = new J().put("profile", profile).put("localFriends", localFriends).put("localGroups", localGroups);
+            J j = new J().put("profile", profile).put("localFriends", localFriends).put("localGroups", localGroups)
+                    .put("openp2pToken", openp2pToken);
             writeFile(localPath(), j.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) { listener.log("本机数据保存失败：" + e.getMessage(), "warn"); }
     }

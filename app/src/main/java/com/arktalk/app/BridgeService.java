@@ -57,11 +57,13 @@ public class BridgeService extends Service {
     private Notification buildNotification() {
         String id = "arktalk";
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        NotificationChannel ch = new NotificationChannel(id, "ArkTalk 运行状态", NotificationManager.IMPORTANCE_MIN);
+        // LOW（而非 MIN）：保证常驻通知在通知栏可见，用户能看到"后台运行中"
+        NotificationChannel ch = new NotificationChannel(id, "ArkTalk 后台运行", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("保持端对端连接在线，关闭会导致收不到消息");
         nm.createNotificationChannel(ch);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, id) : new Notification.Builder(this);
-        return b.setContentTitle("ArkTalk 运行中")
-                .setContentText("端对端聊天 · P2P 直连 · 消息留本机")
+        return b.setContentTitle("ArkTalk 后台运行中")
+                .setContentText("端对端连接保持在线 · 请勿强制停止或清理本应用")
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setOngoing(true)
                 .build();
