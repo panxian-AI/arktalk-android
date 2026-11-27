@@ -725,7 +725,247 @@ public class Bridge extends NanoWSD {
                 return j;
             }
             case "diag-pack": return diagPack();
+            case "backup-info": return backupInfo();
+            case "backup-export": return backupExport();
+            case "backup-import": return backupImport(p);
             default: throw new Exception("未知操作：" + name);
+        }
+    }
+
+    // ---------- 数据备份：导出 / 导入（聊天记录 + 配置，跨版本兼容，格式与 PC 端互通） ----------
+    private JSONObject backupInfo() {
+        long msgs = 0;
+        List<LocalStore.ChatSummary> chats = store.listChats();
+        for (LocalStore.ChatSummary c : chats) {
+            try {
+                org.json.JSONArray arr = store.read(c.chatKey, Integer.MAX_VALUE);
+                msgs += arr.length();
+            } catch (Throwable ignore) { }
+        }
+        return new J().put("format", Backup.FORMAT).put("schema", Backup.SCHEMA)
+                .put("chats", chats.size()).put("messages", msgs)
+                .put("friends", localFriends.length()).put("groups", localGroups.length())
+                .put("outFiles", outFiles.size())
+                .put("dataDir", dataDir.getAbsolutePath());
+    }
+
+    /** 导出全部数据为标准 zip（与 PC 端 src/backup.js 同格式）。返回 base64 + 落盘路径。 */
+    private JSONObject backupExport() throws Exception {
+        List<Backup.Entry> entries = new ArrayList<>();
+        // 1) 归一化配置：安卓把顶层 token 字段收进 settings{}（与 PC 端结构一致）
+        JSONObject settings = new J().put("openp2pToken", openp2pToken).put("openp2pTokens", openp2pTokens);
+        JSONObject contacts = new J().put("profile", profile)
+                .put("friends", localFriends).put("groups", localGroups).put("settings", settings);
+        // 2) 已读 / 撤回 / 下载登记
+        JSONObject readMarksJ = new JSONObject();
+        for (Map.Entry<String, Long> e : readMarks.entrySet()) readMarksJ.put(e.getKey(), e.getValue());
+        JSONObject recalledJ = new JSONObject();
+        for (Map.Entry<String, Set<String>> e : recalled.entrySet()) {
+            if (e.getValue() != null && !e.getValue().isEmpty()) recalledJ.put(e.getKey(), new org.json.JSONArray(e.getValue()));
+        }
+        JSONObject dlJ = new JSONObject();
+        for (Map.Entry<String, JSONObject> e : downloadsDone.entrySet()) dlJ.put(e.getKey(), e.getValue());
+        // 3) 消息：每会话 jsonl 原样拷贝
+        int msgCount = 0, chatCount = 0;
+        File[] msgFiles = store.msgDir.listFiles();
+        if (msgFiles != null) {
+            for (File f : msgFiles) {
+                String nm = f.getName();
+                if (!nm.matches("[pg][0-9]+\\.jsonl")) continue;
+                entries.add(new Backup.Entry("messages/" + nm, readAll(f)));
+                chatCount++;
+                try { msgCount += new String(readAll(f), StandardCharsets.UTF_8).split("\n").length; } catch (Throwable ignore) { }
+            }
+        }
+        // 4) 发出文件：登记 + 本体
+        JSONObject regJ = new JSONObject();
+        long fileBytes = 0;
+        for (Map.Entry<String, JSONObject> e : outFiles.entrySet()) {
+            String fid = e.getKey();
+            regJ.put(fid, e.getValue());
+            File fp = new File(filesDir, fid);
+            if (fp.exists()) { byte[] b = readAll(fp); entries.add(new Backup.Entry("files/" + fid, b)); fileBytes += b.length; }
+        }
+        JSONObject counts = new J().put("messages", msgCount).put("chats", chatCount)
+                .put("friends", localFriends.length()).put("groups", localGroups.length())
+                .put("files", outFiles.size()).put("bytes", fileBytes);
+        String appVer = "";
+        try { appVer = getApkVersionName(); } catch (Throwable ignore) { }
+        Backup.Entry manifest = new Backup.Entry("manifest.json", Backup.makeManifest("android", appVer, counts).toString());
+        List<Backup.Entry> all = new ArrayList<>();
+        all.add(manifest);
+        all.add(new Backup.Entry("data/contacts.json", contacts.toString()));
+        all.add(new Backup.Entry("data/read-marks.json", readMarksJ.toString()));
+        all.add(new Backup.Entry("data/recalled.json", recalledJ.toString()));
+        all.add(new Backup.Entry("data/downloads-done.json", dlJ.toString()));
+        all.add(new Backup.Entry("files/registry.json", regJ.toString()));
+        all.addAll(entries);
+        byte[] zip = Backup.buildZip(all);
+        // 落盘到公共「下载/ArkTalk」+ 返回 base64
+        String where = "";
+        String name = "arktalk-backup-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(new java.util.Date()) + ".zip";
+        File tmp = File.createTempFile("bk-", ".zip", ctx.getCacheDir());
+        writeFile(tmp, zip);
+        String[] pub = publishDownload(tmp, name);
+        if (pub != null) where = pub[0];
+        try { tmp.delete(); } catch (Throwable ignore) { }
+        return new J().put("ok", true).put("base64", android.util.Base64.encodeToString(zip, android.util.Base64.NO_WRAP))
+                .put("where", where).put("size", zip.length).put("counts", counts)
+                .put("schema", Backup.SCHEMA).put("format", Backup.FORMAT);
+    }
+
+    private String getApkVersionName() throws Exception {
+        android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+        return pi.versionName == null ? "" : pi.versionName;
+    }
+
+    /** 导入备份包（base64 标准 zip）。策略=合并（幂等）；policy='replace-profile' 时用备份身份替换本机。 */
+    private JSONObject backupImport(JSONObject p) throws Exception {
+        String b64 = p == null ? "" : p.optString("base64", "");
+        String policy = p == null ? "merge" : p.optString("policy", "merge");
+        if (b64 == null || b64.isEmpty()) throw new Exception("备份内容为空");
+        byte[] bytes;
+        try { bytes = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP); }
+        catch (Throwable t) { throw new Exception("备份内容解码失败"); }
+        Map<String, byte[]> map;
+        try { map = Backup.parseZip(bytes); }
+        catch (Throwable t) { throw new Exception("备份包解析失败：" + t.getMessage()); }
+        String warn = Backup.checkManifest(Backup.json(map, "manifest.json", null));
+        JSONObject imported = new J().put("messages", 0).put("chats", 0).put("friends", 0).put("groups", 0).put("files", 0);
+        int[] skipped = {0};
+
+        // --- 消息：逐会话 append（LocalStore 内部按 message_id 去重 → 幂等）---
+        for (Map.Entry<String, byte[]> e : map.entrySet()) {
+            String nm = e.getKey();
+            java.util.regex.Matcher mm = java.util.regex.Pattern.compile("messages/([pg][0-9]+)\\.jsonl").matcher(nm);
+            if (!mm.matches()) continue;
+            String chatKey = mm.group(1);
+            int added = 0;
+            String text = new String(e.getValue(), StandardCharsets.UTF_8);
+            for (String line : text.split("\n")) {
+                String t = line.trim();
+                if (t.isEmpty()) continue;
+                try {
+                    JSONObject rec = new JSONObject(t);
+                    String mid = rec.optString("message_id", "");
+                    if (mid.isEmpty()) { skipped[0]++; continue; }
+                    if (store.append(chatKey, rec)) added++; else skipped[0]++;
+                } catch (Throwable pe) { skipped[0]++; }
+            }
+            if (added > 0) { imported.put("chats", imported.optInt("chats") + 1); imported.put("messages", imported.optInt("messages") + added); }
+        }
+
+        // --- 配置 ---
+        JSONObject contacts = Backup.json(map, "data/contacts.json", new JSONObject());
+        if (contacts != null) {
+            JSONObject prof = contacts.optJSONObject("profile");
+            if (prof != null && prof.optLong("accountId", 0) > 0 &&
+                    ("replace-profile".equals(policy) || profile == null || profile.optLong("accountId", 0) == 0)) {
+                J np = new J();
+                java.util.Iterator<String> kit = prof.keys();
+                while (kit.hasNext()) { String kk = kit.next(); np.put(kk, prof.opt(kk)); }
+                profile = np;
+                saveLocal();
+            }
+            mergeById(localFriends, contacts.optJSONArray("friends"), "user_id", imported, "friends", skipped);
+            mergeById(localGroups, contacts.optJSONArray("groups"), "group_id", imported, "groups", skipped);
+            JSONObject settings = contacts.optJSONObject("settings");
+            if (settings != null) {
+                org.json.JSONArray toks = settings.optJSONArray("openp2pTokens");
+                Set<String> seen = new HashSet<>();
+                for (int i = 0; i < openp2pTokens.length(); i++) {
+                    JSONObject t = openp2pTokens.optJSONObject(i);
+                    if (t != null) seen.add(t.optString("token", ""));
+                }
+                if (toks != null) for (int i = 0; i < toks.length(); i++) {
+                    JSONObject t = toks.optJSONObject(i);
+                    if (t == null) continue;
+                    String tk = t.optString("token", "");
+                    if (!tk.isEmpty() && !seen.contains(tk)) { seen.add(tk); openp2pTokens.put(t); }
+                }
+                if ((openp2pToken == null || openp2pToken.isEmpty()) && !settings.optString("openp2pToken", "").isEmpty())
+                    openp2pToken = settings.optString("openp2pToken", "");
+                saveLocal();
+            }
+        }
+
+        // --- 已读：取较新 ---
+        JSONObject marks = Backup.json(map, "data/read-marks.json", new JSONObject());
+        if (marks != null) {
+            java.util.Iterator<String> it = marks.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                long ts = marks.optLong(k, 0);
+                if (ts > readMarks.getOrDefault(k, 0L)) readMarks.put(k, ts);
+            }
+            saveReadMarks();
+        }
+
+        // --- 撤回：并集 ---
+        JSONObject rec = Backup.json(map, "data/recalled.json", new JSONObject());
+        if (rec != null) {
+            java.util.Iterator<String> it = rec.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                org.json.JSONArray arr = rec.optJSONArray(k);
+                if (arr == null) continue;
+                Set<String> set = recalled.get(k);
+                if (set == null) { set = new HashSet<>(); recalled.put(k, set); }
+                for (int i = 0; i < arr.length(); i++) set.add(String.valueOf(arr.opt(i)));
+            }
+            saveRecalled();
+        }
+
+        // --- 下载登记：并集（本地优先）---
+        JSONObject dl = Backup.json(map, "data/downloads-done.json", new JSONObject());
+        if (dl != null) {
+            java.util.Iterator<String> it = dl.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                JSONObject v = dl.optJSONObject(k);
+                if (v != null && !downloadsDone.containsKey(k)) downloadsDone.put(k, v);
+            }
+            saveDownloadsDone();
+        }
+
+        // --- 文件本体：补缺失 ---
+        JSONObject reg = Backup.json(map, "files/registry.json", new JSONObject());
+        if (reg != null) {
+            java.util.Iterator<String> it = reg.keys();
+            while (it.hasNext()) {
+                String fid = it.next();
+                byte[] data = map.get("files/" + fid);
+                File fp = new File(filesDir, fid);
+                if (data != null && !fp.exists()) { writeFile(fp, data); imported.put("files", imported.optInt("files") + 1); }
+                JSONObject meta = reg.optJSONObject(fid);
+                if (meta != null && !outFiles.containsKey(fid)) outFiles.put(fid, meta);
+            }
+            saveOutRegistry();
+        }
+
+        JSONObject schemaJ = Backup.json(map, "manifest.json", new JSONObject());
+        listener.log("备份导入完成：" + imported.optInt("messages") + " 条消息 / " + imported.optInt("friends") + " 联系人 / " + imported.optInt("files") + " 文件", "info");
+        return new J().put("ok", true).put("warn", warn == null ? JSONObject.NULL : warn)
+                .put("imported", imported).put("skipped", skipped[0])
+                .put("schema", schemaJ == null ? JSONObject.NULL : schemaJ.opt("schema"));
+    }
+
+    /** 按 id 合并 JSONArray（去重）。 */
+    private void mergeById(JSONArray dst, org.json.JSONArray src, String key, JSONObject imported,
+                           String countKey, int[] skipped) throws Exception {
+        if (src == null) return;
+        Set<String> have = new HashSet<>();
+        for (int i = 0; i < dst.length(); i++) {
+            JSONObject o = dst.optJSONObject(i);
+            if (o != null) have.add(String.valueOf(o.opt(key)));
+        }
+        for (int i = 0; i < src.length(); i++) {
+            JSONObject item = src.optJSONObject(i);
+            if (item == null) { skipped[0]++; continue; }
+            String id = String.valueOf(item.opt(key));
+            if (id.isEmpty() || "null".equals(id) || have.contains(id)) { skipped[0]++; continue; }
+            have.add(id); dst.put(item);
+            imported.put(countKey, imported.optInt(countKey) + 1);
         }
     }
 
