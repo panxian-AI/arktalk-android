@@ -62,7 +62,8 @@ public class Bridge extends NanoWSD {
     public J profile;                          // {accountId, nickname, avatar}
     public final JSONArray localFriends = new JSONArray();
     public final JSONArray localGroups = new JSONArray();
-    public String openp2pToken = "";           // 跨网穿透令牌（两台设备填同一个即可互通）
+    public String openp2pToken = "";           // 当前生效的跨网穿透令牌
+    public JSONArray openp2pTokens = new JSONArray(); // 保存的多个令牌 [{id,name,token}]
 
     private PeerLink link;
     private Process op2pProc;                  // OpenP2P 穿透进程（填了令牌才拉起）
@@ -706,6 +707,10 @@ public class Bridge extends NanoWSD {
                 return j;
             }
             case "set-openp2p-token": return setOpenP2pToken(p);
+            case "list-tokens": return listTokens();
+            case "add-token": return addToken(p);
+            case "switch-token": return switchToken(p);
+            case "remove-token": return removeToken(p);
             case "dns-tunnel": {
                 J j = new J();
                 boolean authorized;
@@ -843,6 +848,66 @@ public class Bridge extends NanoWSD {
         refreshRelay();
         listener.log(openp2pToken.isEmpty() ? "跨网穿透已停用" : "跨网穿透已启用", "info");
         return new J().put("enabled", !openp2pToken.isEmpty());
+    }
+
+    // ---------- 多令牌管理（保存多个 OpenP2P 令牌，随时切换）----------
+    private String maskToken(String t) {
+        String s = String.valueOf(t == null ? "" : t);
+        return s.length() <= 8 ? "••••" : s.substring(0, Math.min(3, s.length())) + "••••" + s.substring(Math.max(0, s.length() - 3));
+    }
+    private JSONObject listTokens() {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < openp2pTokens.length(); i++) {
+            JSONObject x = openp2pTokens.optJSONObject(i);
+            if (x == null) continue;
+            String tk = x.optString("token", "");
+            out.put(new J().put("id", x.optString("id", "")).put("name", x.optString("name", "未命名"))
+                    .put("masked", maskToken(tk)).put("active", tk.equals(openp2pToken)));
+        }
+        return new J().put("tokens", out).put("activeId", "");
+    }
+    private JSONObject addToken(JSONObject p) {
+        String tk = p == null ? "" : p.optString("token", "").trim();
+        if (tk.isEmpty()) throw new RuntimeException("令牌不能为空");
+        for (int i = 0; i < openp2pTokens.length(); i++) {
+            JSONObject x = openp2pTokens.optJSONObject(i);
+            if (x != null && tk.equals(x.optString("token", ""))) throw new RuntimeException("这个令牌已经保存过了");
+        }
+        String name = p.optString("name", "").trim();
+        if (name.isEmpty()) name = "令牌 " + (openp2pTokens.length() + 1);
+        String id = "tk_" + System.currentTimeMillis() + "_" + Integer.toHexString((int) (Math.random() * 0xffff));
+        openp2pTokens.put(new J().put("id", id).put("name", name).put("token", tk));
+        if (openp2pToken.isEmpty()) openp2pToken = tk;
+        saveLocal();
+        if (tk.equals(openp2pToken)) refreshRelay();
+        return listTokens();
+    }
+    private JSONObject switchToken(JSONObject p) {
+        String id = p == null ? "" : p.optString("id", "");
+        for (int i = 0; i < openp2pTokens.length(); i++) {
+            JSONObject x = openp2pTokens.optJSONObject(i);
+            if (x != null && id.equals(x.optString("id", ""))) {
+                openp2pToken = x.optString("token", "");
+                saveLocal(); refreshRelay();
+                listener.log("已切换到令牌：" + x.optString("name", ""), "info");
+                return listTokens();
+            }
+        }
+        throw new RuntimeException("找不到这个令牌");
+    }
+    private JSONObject removeToken(JSONObject p) {
+        String id = p == null ? "" : p.optString("id", "");
+        for (int i = 0; i < openp2pTokens.length(); i++) {
+            JSONObject x = openp2pTokens.optJSONObject(i);
+            if (x != null && id.equals(x.optString("id", ""))) {
+                boolean wasActive = x.optString("token", "").equals(openp2pToken);
+                openp2pTokens.remove(i);
+                if (wasActive) openp2pToken = openp2pTokens.length() > 0 ? openp2pTokens.optJSONObject(0).optString("token", "") : "";
+                saveLocal(); refreshRelay();
+                return listTokens();
+            }
+        }
+        throw new RuntimeException("找不到这个令牌");
     }
 
     private JSONObject setProfile(JSONObject p) {
@@ -1173,6 +1238,12 @@ public class Bridge extends NanoWSD {
 
     // ---------- 自动更新（只认 stable.json 里 stable=true 的版本） ----------
     private static final String UPDATE_URL = "https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json";
+    // 公告牌多线路：并发测速，谁快用谁；国内 raw 卡住时自动走 jsdelivr/ghproxy
+    private static final String[] UPDATE_URLS = {
+        "https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json",
+        "https://cdn.jsdelivr.net/gh/panxian-AI/arktalk@main/stable.json",
+        "https://ghproxy.net/https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json"
+    };
     private static final String APK_NAME = "arktalk-update.apk";
     private static final String APK_BACKUP = "arktalk-backup.apk";
 
@@ -1221,6 +1292,32 @@ public class Bridge extends NanoWSD {
         throw new Exception("重定向次数过多");
     }
 
+    /**
+     * 多线路并发测速：所有线路同时请求，谁先成功返回用谁（=最快线路），其余取消。
+     * 每条线路自身有 15s 连接/读超时；invokeAny 只取第一个成功结果，不会永远 pending。
+     */
+    private volatile String lastUpdateSource = "";
+    private String httpGetFastest(String[] urls) throws Exception {
+        if (urls == null || urls.length == 0) throw new Exception("没有可用线路");
+        ExecutorService racers = Executors.newFixedThreadPool(urls.length);
+        try {
+            java.util.List<java.util.concurrent.Callable<String>> tasks = new java.util.ArrayList<>();
+            for (final String u : urls) {
+                tasks.add(() -> {
+                    String s = httpGetString(u + (u.contains("?") ? "&" : "?") + "t=" + System.currentTimeMillis());
+                    try { lastUpdateSource = new java.net.URL(u).getHost(); } catch (Throwable ignore) { lastUpdateSource = u; }
+                    return s;
+                });
+            }
+            // 外层硬超时：即使所有线路都在 DNS 阶段卡住，22s 后强制放弃
+            return racers.invokeAny(tasks, 22, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException te) {
+            throw new Exception("所有线路均超时（22s）");
+        } finally {
+            racers.shutdownNow();
+        }
+    }
+
     private String skipVersion() {
         try { return new String(java.nio.file.Files.readAllBytes(new File(dataDir, "update-skip.txt").toPath()), StandardCharsets.UTF_8).trim(); }
         catch (Throwable e) { return ""; }
@@ -1230,7 +1327,7 @@ public class Bridge extends NanoWSD {
     private JSONObject updateCheck(JSONObject p) {
         J j = new J();
         try {
-            String txt = httpGetString(UPDATE_URL + "?t=" + System.currentTimeMillis());
+            String txt = httpGetFastest(UPDATE_URLS);
             JSONObject info = new JSONObject(txt);
             String ver = info.optString("version", "");
             boolean stable = info.optBoolean("stable", false);
@@ -1245,7 +1342,8 @@ public class Bridge extends NanoWSD {
              .put("stable", stable).put("notes", info.optString("notes", ""))
              .put("published", info.optString("published", "")).put("assetUrl", asset)
              .put("skipped", ver.equals(skipVersion()))
-             .put("canRollback", hasUpdateBackup());
+             .put("canRollback", hasUpdateBackup())
+             .put("source", lastUpdateSource);
             return j;
         } catch (Throwable e) {
             j.put("error", "检查失败：" + e.getMessage());
@@ -1259,6 +1357,29 @@ public class Bridge extends NanoWSD {
             java.nio.file.Files.write(new File(dataDir, "update-skip.txt").toPath(), v.getBytes(StandardCharsets.UTF_8));
             return new J().put("ok", true);
         } catch (Throwable e) { return new J().put("ok", false).put("error", e.getMessage()); }
+    }
+
+    /** 单线路下载到 dest（跟随重定向），返回字节数。 */
+    private long downloadOne(String url, File dest) throws Exception {
+        java.net.HttpURLConnection c = null;
+        for (int i = 0; i < 5; i++) {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setConnectTimeout(20000); c.setReadTimeout(60000);
+            c.setRequestProperty("User-Agent", "ArkTalk-Updater");
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
+                url = c.getHeaderField("Location"); c.disconnect(); c = null; continue;
+            }
+            if (code != 200 && code != 206) throw new Exception("下载失败 HTTP " + code);
+            break;
+        }
+        if (c == null) throw new Exception("重定向次数过多");
+        InputStream in = c.getInputStream();
+        OutputStream out = new FileOutputStream(dest);
+        byte[] buf = new byte[16384]; int len; long total = 0;
+        while ((len = in.read(buf)) > 0) { out.write(buf, 0, len); total += len; }
+        out.close(); in.close(); c.disconnect();
+        return total;
     }
 
     /** 下载新 APK 到 update/，并把当前 APK 备份一份供回退。 */
@@ -1278,24 +1399,26 @@ public class Bridge extends NanoWSD {
             if (curApk.exists()) {
                 java.nio.file.Files.copy(curApk.toPath(), new File(dir, APK_BACKUP).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
-            // 下载（跟随重定向）
-            java.net.HttpURLConnection c = null;
-            for (int i = 0; i < 5; i++) {
-                c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                c.setConnectTimeout(20000); c.setReadTimeout(60000);
-                c.setRequestProperty("User-Agent", "ArkTalk-Updater");
-                int code = c.getResponseCode();
-                if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) { url = c.getHeaderField("Location"); c.disconnect(); c = null; continue; }
-                if (code != 200) throw new Exception("下载失败 HTTP " + code);
-                break;
+            // 多线路下载：GitHub 直连 + 代理镜像，逐条尝试，谁通用谁
+            java.util.List<String> urls = new java.util.ArrayList<>();
+            urls.add(url);
+            if (url.startsWith("https://github.com/")) {
+                urls.add("https://ghproxy.net/" + url);
+                urls.add("https://gh-proxy.com/" + url);
             }
-            if (c == null) throw new Exception("重定向次数过多");
-            InputStream in = c.getInputStream();
-            OutputStream out = new FileOutputStream(dest);
-            byte[] buf = new byte[16384]; int len; long total = 0;
-            while ((len = in.read(buf)) > 0) { out.write(buf, 0, len); total += len; }
-            out.close(); in.close(); c.disconnect();
-            if (total < 1024 * 100) throw new Exception("安装包过小，可能下载失败");
+            long total = 0; String lastErr = "";
+            for (String candidate : urls) {
+                try {
+                    total = downloadOne(candidate, dest);
+                    if (total >= 1024 * 100) break;
+                    throw new Exception("安装包过小");
+                } catch (Throwable de) {
+                    lastErr = String.valueOf(de.getMessage());
+                    total = 0;
+                    if (dest.exists()) dest.delete();
+                }
+            }
+            if (total < 1024 * 100) throw new Exception("所有下载线路均失败：" + lastErr);
             return new J().put("ok", true).put("version", chk.optString("latest")).put("bytes", total);
         } catch (Throwable e) {
             return new J().put("ok", false).put("error", "下载失败：" + e.getMessage());
@@ -1878,6 +2001,9 @@ public class Bridge extends NanoWSD {
             if (friends != null) for (int i = 0; i < friends.length(); i++) localFriends.put(friends.get(i));
             if (groups != null) for (int i = 0; i < groups.length(); i++) localGroups.put(groups.get(i));
             openp2pToken = j.optString("openp2pToken", "");
+            JSONArray saved = j.optJSONArray("openp2pTokens");
+            openp2pTokens = new JSONArray();
+            if (saved != null) for (int i = 0; i < saved.length(); i++) openp2pTokens.put(saved.get(i));
         } catch (Exception ignore) { }
         if (profile == null) {
             // 账号认设备：首次运行自动生成本机账号 ID，无需注册
@@ -1890,7 +2016,7 @@ public class Bridge extends NanoWSD {
     private void saveLocal() {
         try {
             J j = new J().put("profile", profile).put("localFriends", localFriends).put("localGroups", localGroups)
-                    .put("openp2pToken", openp2pToken);
+                    .put("openp2pToken", openp2pToken).put("openp2pTokens", openp2pTokens);
             writeFile(localPath(), j.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) { listener.log("本机数据保存失败：" + e.getMessage(), "warn"); }
     }
