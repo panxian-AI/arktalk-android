@@ -375,13 +375,24 @@ public class Bridge extends NanoWSD {
 
     /** 把 assets 里的可执行程序释放到私有目录（大小一致则跳过，避免每次重写 10MB）。 */
     private void extractAssetIfNeeded(String assetPath, File dest) throws Exception {
+        // 旧版本（v0.5.7 及之前）会在此路径留一个指向 lib 目录 libopenp2p.so 的符号链接；
+        // 新版 APK 不再内置该 lib 后链接悬空：File.exists() 对它返回 false，
+        // 但 FileOutputStream 打开悬空链接会 ENOENT——必须先识别并清掉
+        java.nio.file.Path destPath = dest.toPath();
+        if (java.nio.file.Files.isSymbolicLink(destPath)) {
+            java.nio.file.Files.delete(destPath);
+        } else if (dest.exists() && !dest.isFile()) {
+            throw new Exception("路径被非普通文件占用：" + dest);
+        }
         long expected = -1;
         try (java.io.InputStream probe = ctx.getAssets().openFd(assetPath).createInputStream()) {
             expected = ctx.getAssets().openFd(assetPath).getLength();
         } catch (Exception ignore) { /* 压缩存储时无 openFd，直接按内容复制 */ }
-        if (dest.exists() && expected > 0 && dest.length() == expected) return;
+        if (dest.exists() && dest.isFile() && expected > 0 && dest.length() == expected) return;
         //noinspection ResultOfMethodCallIgnored
         dest.getParentFile().mkdirs();
+        // 覆盖写之前先删旧文件，规避残留只读属性/异常文件导致的 open failed
+        if (dest.exists()) { /*noinspection ResultOfMethodCallIgnored*/ dest.delete(); }
         try (java.io.InputStream in = ctx.getAssets().open(assetPath);
              java.io.FileOutputStream out = new java.io.FileOutputStream(dest)) {
             byte[] buf = new byte[128 * 1024];

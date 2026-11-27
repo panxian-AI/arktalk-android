@@ -13,7 +13,7 @@ android {
         // （内置穿透程序 openp2p 需要以进程方式运行，Termux 等同类应用都用这个办法）
         targetSdk 28
         versionCode 10
-        versionName "0.5.9"
+        versionName "0.5.10"
     }
 
     buildTypes {
