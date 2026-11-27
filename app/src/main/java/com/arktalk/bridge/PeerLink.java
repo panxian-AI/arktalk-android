@@ -40,6 +40,8 @@ public class PeerLink {
         void onPeerMessage(PeerMsg m);
         void onPeerProfile(String accountId, String nickname, String avatar);
         void onFileFrame(String from, JSONObject frame);
+        /** 入站连接自动学习到对端最新地址（对方换网免手填），上层落盘。 */
+        default void onEndpointLearned(String accountId, String endpoint) { }
         void log(String msg, String level);
     }
 
@@ -53,6 +55,7 @@ public class PeerLink {
     private static class Conn {
         String side;      // inbound / outbound
         volatile String peerId;
+        volatile String remoteIp; // 入站来源 IP（自动学习对端最新地址用）
         final List<JSONObject> pendingAck = new ArrayList<>();
     }
 
@@ -64,7 +67,8 @@ public class PeerLink {
 
     private final Map<String, WebSocket> peers = new ConcurrentHashMap<>();
     private final Map<WebSocket, Conn> conns = new ConcurrentHashMap<>();
-    private final Map<String, String> endpoints = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> endpoints = new ConcurrentHashMap<>(); // 账号 -> 地址列表（可多个轮换）
+    private final Map<String, Integer> epIdx = new ConcurrentHashMap<>();          // 账号 -> 上次拨号下标
     private final Map<String, ScheduledFuture<?>> retries = new ConcurrentHashMap<>();
     private volatile WsServer server;
     private volatile boolean stopped = false;
@@ -97,17 +101,33 @@ public class PeerLink {
     }
 
     // ---------- 登记/发送 ----------
-    /** 登记/更新对端地址，并（若未连）发起出站连接。endpoint 形如 host:port。 */
-    public void setEndpoint(String accountId, String endpoint) {
+    /**
+     * 登记/更新对端地址，并（若未连）发起出站连接。
+     * endpoint 支持多个地址（逗号/空格分隔），拨号失败自动轮换——适配网络环境变化。
+     * @return 是否新增了地址
+     */
+    public boolean setEndpoint(String accountId, String endpoint) {
         String id = String.valueOf(accountId);
-        String ep = endpoint == null ? "" : endpoint.trim();
-        if (ep.isEmpty()) return;
-        String norm = ep.contains(":") ? ep : ep + ":" + 3021;
-        if (norm.equals(endpoints.get(id))) return;
-        endpoints.put(id, norm);
-        synchronized (peers) {
-            if (!peers.containsKey(id)) dial(id);
+        List<String> list = new ArrayList<>();
+        if (endpoint != null) {
+            for (String s : endpoint.split("[\\s,;，；]+")) {
+                s = s.trim();
+                if (s.isEmpty()) continue;
+                list.add(s.contains(":") ? s : s + ":" + 3021);
+            }
         }
+        if (list.isEmpty()) return false;
+        List<String> cur = endpoints.computeIfAbsent(id, k -> new ArrayList<>());
+        boolean added = false;
+        synchronized (cur) {
+            for (String a : list) if (!cur.contains(a)) { cur.add(a); added = true; }
+        }
+        if (added) {
+            synchronized (peers) {
+                if (!peers.containsKey(id)) dial(id);
+            }
+        }
+        return added;
     }
 
     public boolean isOnline(String accountId) {
@@ -186,7 +206,13 @@ public class PeerLink {
     // ---------- 入站服务端 ----------
     private class WsServer extends WebSocketServer {
         WsServer(InetSocketAddress addr) { super(addr); }
-        @Override public void onOpen(WebSocket ws, ClientHandshake h) { setup(ws, "inbound"); }
+        @Override public void onOpen(WebSocket ws, ClientHandshake h) {
+            setup(ws, "inbound");
+            Conn c = conns.get(ws);
+            if (c != null && ws.getRemoteSocketAddress() != null) {
+                c.remoteIp = ws.getRemoteSocketAddress().getAddress().getHostAddress();
+            }
+        }
         @Override public void onClose(WebSocket ws, int code, String reason, boolean remote) { closed(ws); }
         @Override public void onMessage(WebSocket ws, String message) { handle(ws, message); }
         @Override public void onError(WebSocket ws, Exception ex) { /* close 会跟着来 */ }
@@ -219,6 +245,11 @@ public class PeerLink {
                 }
                 c.peerId = peerId;
                 peers.put(peerId, ws);
+                // 自动学习：对方连进来时记住它的最新 IP（换网不用重新填地址）
+                if ("inbound".equals(c.side) && c.remoteIp != null) {
+                    String learned = learnEndpoint(peerId, c.remoteIp);
+                    if (learned != null) listener.onEndpointLearned(peerId, learned);
+                }
                 J hello = new J();
                 hello.put("v", PROTO).put("type", "hello").put("accountId", selfId);
                 ws.send(hello.toString());
@@ -264,6 +295,22 @@ public class PeerLink {
         }
     }
 
+    /** 学习到的对端地址（入站来源 IP + 对端 P2P 端口）。已存在返回 null。 */
+    private String learnEndpoint(String peerId, String ip) {
+        List<String> cur = endpoints.computeIfAbsent(peerId, k -> new ArrayList<>());
+        String knownPort = null;
+        synchronized (cur) {
+            for (String a : cur) {
+                String p = a.substring(a.lastIndexOf(':') + 1);
+                if (p.matches("\\d+")) { knownPort = p; break; }
+            }
+            String cand = ip + ":" + (knownPort != null ? knownPort : String.valueOf(3021));
+            if (cur.contains(cand)) return null;
+            cur.add(0, cand); // 最新地址排最前，优先拨
+            return cand;
+        }
+    }
+
     /** 双连接仲裁：保留由较小 accountId 一方发起的连接。clientOf = 该连接的发起方 id。 */
     private WebSocket preferKeep(WebSocket newWs, WebSocket oldWs, String peerId, Conn newConn) {
         String a = newConn.side.equals("outbound") ? selfId : peerId;
@@ -295,8 +342,17 @@ public class PeerLink {
 
     // ---------- 出站客户端 ----------
     private void dial(String accountId) {
-        String ep = endpoints.get(accountId);
-        if (ep == null || stopped) return;
+        List<String> list = endpoints.get(accountId);
+        if (list == null || list.isEmpty() || stopped) return;
+        // 多地址轮换：每次拨号用下一个地址（网络环境变化时自动适应）
+        int idx;
+        String ep;
+        synchronized (list) {
+            idx = (epIdx.containsKey(accountId) ? epIdx.get(accountId) : 0) % list.size();
+            epIdx.put(accountId, idx + 1);
+            ep = list.get(idx);
+        }
+        listener.log("拨号 " + accountId + " → " + ep + "（地址 " + (idx + 1) + "/" + list.size() + "）", "info");
         URI uri;
         try { uri = URI.create("ws://" + ep); } catch (Exception e) { return; }
         WebSocketClient client = new WebSocketClient(uri) {
@@ -307,7 +363,9 @@ public class PeerLink {
             }
             @Override public void onMessage(String message) { handle(this, message); }
             @Override public void onClose(int code, String reason, boolean remote) { closed(this); }
-            @Override public void onError(Exception ex) { /* close 会跟着来 */ }
+            @Override public void onError(Exception ex) {
+                listener.log("连接 " + ep + " 失败：" + ex.getMessage() + "（将轮换地址重试）", "warn");
+            }
         };
         setup(client, "outbound");
         client.connect();

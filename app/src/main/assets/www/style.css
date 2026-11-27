@@ -171,6 +171,16 @@ body { font: 14px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--te
 .cg-member:hover { background: var(--hover); }
 .cg-member .avatar { width: 26px; height: 26px; }
 
+/* 连接信息行：输入框 + 复制/粘贴按钮并排 */
+.ci-row { display: flex; gap: 6px; }
+.ci-row input { flex: 1; min-width: 0; font-size: 12px; }
+.ci-row .mini { flex: none; }
+.mini:disabled { opacity: .6; cursor: not-allowed; }
+.cg-members { max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 4px; }
+.cg-member { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+.cg-member:hover { background: var(--hover); }
+.cg-member .avatar { width: 26px; height: 26px; }
+
 /* ==================== 手机/触屏适配 ==================== */
 #btn-back { display: none; border: 0; background: none; color: var(--text); font-size: 28px; line-height: 1; padding: 4px 12px 4px 4px; cursor: pointer; flex: none; }
 #btn-back:active { opacity: .6; }

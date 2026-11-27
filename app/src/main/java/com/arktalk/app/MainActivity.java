@@ -33,6 +33,9 @@ public class MainActivity extends Activity {
         Intent svc = new Intent(this, BridgeService.class);
         startForegroundService(svc);
 
+        // 沉浸式全屏：隐藏系统状态栏（下滑临时呼出，松手自动收回）
+        hideSystemBars();
+
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -129,9 +132,26 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        // 回到会话列表而不是退出；再按一次退出 Activity（服务仍保持桥在线）
-        if (web.canGoBack()) web.goBack();
+        // 手机端：聊天页先回会话列表，再按才退 Activity（服务仍保持桥在线）
+        if (web != null && web.canGoBack()) web.goBack();
         else super.onBackPressed();
+    }
+
+    /** 沉浸式全屏（sticky）：状态栏/导航栏隐藏，边缘下滑临时呼出。 */
+    private void hideSystemBars() {
+        View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars(); // 弹软键盘/权限框后系统栏会回来，拿回焦点时重新隐藏
     }
 
     @Override protected void onDestroy() {

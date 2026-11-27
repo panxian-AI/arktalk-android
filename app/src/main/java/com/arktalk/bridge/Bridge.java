@@ -106,6 +106,22 @@ public class Bridge extends NanoWSD {
             @Override public void onPeerMessage(PeerLink.PeerMsg m) { onPeerMessage(m); }
             @Override public void onPeerProfile(String id, String nickname, String avatar) { onPeerProfile(id, nickname, avatar); }
             @Override public void onFileFrame(String from, JSONObject frame) { onFileFrame(from, frame); }
+            @Override public void onEndpointLearned(String accountId, String endpoint) {
+                // 对方换网后连进来 → 自动把它的最新 IP 记进联系人（网络环境变化免手填）
+                try {
+                    for (int i = 0; i < localFriends.length(); i++) {
+                        JSONObject f = localFriends.optJSONObject(i);
+                        if (f == null || f.optLong("user_id") != Long.parseLong(accountId)) continue;
+                        String[] cur = String.valueOf(f.optString("endpoint", "")).split("[\\s,;，；]+");
+                        for (String a : cur) if (a.equals(endpoint)) return;
+                        f.put("endpoint", endpoint + (cur.length > 0 && !cur[0].isEmpty() ? "," + f.optString("endpoint", "") : ""));
+                        saveLocal();
+                        broadcastHello();
+                        listener.log("自动更新 " + accountId + " 的地址 → " + endpoint, "info");
+                        return;
+                    }
+                } catch (Exception e) { listener.log("学习地址落盘失败：" + e.getMessage(), "warn"); }
+            }
             @Override public void log(String msg, String level) { listener.log(msg, level); }
         });
         loadOutRegistry();
@@ -137,6 +153,18 @@ public class Bridge extends NanoWSD {
         if ("/api/config".equals(uri)) {
             J cfg = new J();
             cfg.put("uiToken", uiToken).put("selfId", profile.optLong("accountId")).put("p2pPort", p2pPort);
+            // 本机所有局域网 IPv4（供“复制连接信息”用）
+            org.json.JSONArray lan = new org.json.JSONArray();
+            try {
+                for (java.util.Enumeration<java.net.NetworkInterface> en = java.net.NetworkInterface.getNetworkInterfaces(); en.hasMoreElements(); ) {
+                    java.net.NetworkInterface ni = en.nextElement();
+                    if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
+                    for (java.net.InetAddress a : java.util.Collections.list(ni.getInetAddresses())) {
+                        if (!a.isLoopbackAddress() && a instanceof java.net.Inet4Address) lan.put(a.getHostAddress());
+                    }
+                }
+            } catch (Exception ignore) { }
+            cfg.put("lanAddrs", lan);
             return newFixedLengthResponse(Response.Status.OK, "application/json", cfg.toString());
         }
         if ("/api/upload".equals(uri) && Method.POST.equals(session.getMethod())) {
