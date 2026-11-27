@@ -30,8 +30,14 @@ const avatarOfGroup = (gid, name) => localAvatar(name ?? `群 ${gid}`, gid);
 
 /* ---------- 连接 ---------- */
 async function boot() {
-  uiCfg = await fetch('/api/config').then((r) => r.json());
-  connect(new URL(`/ws?token=${uiCfg.uiToken}`, location.href.replace(/^http/, 'ws')).href);
+  // 桥可能在重启（崩溃自动拉起/手动重启）：拉配置失败不能让重连链断掉，
+  // 否则界面会永久停在旧状态（"收不到消息"但桥其实一直在收）。
+  try {
+    uiCfg = await fetch('/api/config').then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); });
+    connect(new URL(`/ws?token=${uiCfg.uiToken}`, location.href.replace(/^http/, 'ws')).href);
+  } catch {
+    setTimeout(boot, 2000);
+  }
 }
 function connect(url) {
   ws = new WebSocket(url);
@@ -1231,8 +1237,16 @@ $('btn-voice').onclick = () => {
   if (!activeChat) return;
   if (recState) stopRecording(false);
   else startRecording().catch((e) => {
-    $('send-hint').textContent = `无法录音：${e.message}`;
-    setTimeout(() => { $('send-hint').textContent = ''; }, 4000);
+    // 常见失败按名字归类，给出可执行的指引而不是干巴巴的报错
+    const hint = e.name === 'NotAllowedError'
+      ? '无法录音：麦克风权限被拒绝。请到 系统设置 → 应用 → ArkTalk → 权限，开启麦克风后再试'
+      : e.name === 'NotFoundError'
+        ? '无法录音：设备上没有找到可用的麦克风'
+        : e.name === 'NotReadableError'
+          ? '无法录音：麦克风被其他应用占用，关闭占用后重试'
+          : `无法录音：${e.name || ''} ${e.message}`;
+    $('send-hint').textContent = hint;
+    setTimeout(() => { $('send-hint').textContent = ''; }, 6000);
   });
 };
 document.addEventListener('keydown', (e) => {

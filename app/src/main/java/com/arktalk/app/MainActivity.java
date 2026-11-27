@@ -69,7 +69,7 @@ public class MainActivity extends Activity {
             @Override public void onPageFinished(WebView v, String url) {
                 errorRetries = 0;
                 // 告诉页面「这里有原生能力」，前端据此显示 DNS 修复入口
-                try { v.evaluateJavascript("window.arkNative=true;", null); } catch (Throwable ignore) { }
+                try { v.evaluateJavascript("window.arkNative=true;window.arkMic=" + (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) + ";", null); } catch (Throwable ignore) { }
                 // 页面能加载说明桥已就绪：确保选文件启动器已注册（覆盖桥比界面晚就绪的窗口期）
                 com.arktalk.bridge.Bridge b2 = BridgeService.bridge();
                 if (b2 != null) b2.pickStarter = pickStarter;
@@ -237,10 +237,24 @@ public class MainActivity extends Activity {
                 try { req.grant(req.getResources()); } catch (Throwable ignore) { }
             } else {
                 try { req.deny(); } catch (Throwable ignore) { }
+                // 「不再询问」状态下系统会静默拒绝 requestPermissions，唯一出路是设置页手动开
+                if (!shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO)) {
+                    openAppSettings();
+                }
             }
             return;
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    }
+
+    /** 打开本应用系统设置页（用户在「不再询问」状态下去手动开麦克风）。 */
+    private void openAppSettings() {
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable ignore) { }
     }
 
     @Override public void onBackPressed() {
