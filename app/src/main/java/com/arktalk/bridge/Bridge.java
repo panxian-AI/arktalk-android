@@ -180,18 +180,50 @@ public class Bridge extends NanoWSD {
                     J app = new J();
                     app.put("AppName", "arktalk-f" + uid).put("Protocol", "tcp")
                        .put("SrcPort", 13100 + i).put("PeerNode", "arktalk-" + uid)
-                       .put("DstPort", p2pPort).put("DstHost", "localhost");
+                       .put("DstPort", p2pPort).put("DstHost", "localhost")
+                       .put("Enabled", 1); // 不写默认是 0（禁用）！Go 零值
                     apps.put(app);
                 }
                 J network = new J();
-                network.put("Node", "arktalk-" + selfId).put("Token", openp2pToken)
+                // OpenP2P v3 的 Token 是 uint64 数值类型（json 严格解析，字符串会导致整个 config.json 加载失败）
+                long numToken = 0;
+                try { numToken = Long.parseLong(openp2pToken.trim()); } catch (Exception ignore) { }
+                if (numToken <= 0) {
+                    listener.log("OpenP2P：令牌无效——必须是 console.openp2p.cn 个人资料里那串数字", "warn");
+                    return;
+                }
+                network.put("Node", "arktalk-" + selfId).put("Token", numToken)
                        .put("ShareBandwidth", 10).put("ServerHost", "api.openp2p.cn").put("ServerPort", 27183);
                 J cfg = new J().put("network", network).put("apps", apps);
                 writeFile(new File(workDir, "config.json"), cfg.toString().getBytes(StandardCharsets.UTF_8));
                 stopRelay();
-                File exe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libopenp2p.so");
-                if (!exe.exists()) { listener.log("OpenP2P：找不到内置穿透程序，穿透未启用", "warn"); return; }
-                ProcessBuilder pb = new ProcessBuilder(exe.getAbsolutePath());
+                // OpenP2P 启动时 os.Chdir(os.Args[0] 所在目录)——配置文件必须和可执行文件同目录。
+                // jniLibs 目录只读，所以在可写目录建一个指向 libopenp2p.so 的符号链接，
+                // 链接所在目录即成为它的工作目录（内核按真实文件校验执行权限，不违反 W^X）。
+                File workLink = new File(workDir, "openp2p-bin");
+                File realExe = new File(ctx.getApplicationInfo().nativeLibraryDir, "libopenp2p.so");
+                if (!realExe.exists()) { listener.log("OpenP2P：找不到内置穿透程序，穿透未启用", "warn"); return; }
+                if (!workLink.exists()) {
+                    try {
+                        java.nio.file.Files.createSymbolicLink(workLink.toPath(), realExe.toPath());
+                    } catch (Throwable t) {
+                        // API < 26 等场景：退回 ln -s
+                        try {
+                            Process ln = Runtime.getRuntime().exec(new String[]{"ln", "-s", realExe.getAbsolutePath(), workLink.getAbsolutePath()});
+                            ln.waitFor();
+                        } catch (Throwable t2) { /* 忽略，下面探测 */ }
+                    }
+                }
+                if (!workLink.exists()) {
+                    listener.log("OpenP2P：无法创建穿透程序链接（符号链接失败），穿透未启用", "warn");
+                    return;
+                }
+                // CLI 参数兜底（配置文件万一损坏也不失联）
+                List<String> cmd = new ArrayList<>();
+                cmd.add(workLink.getAbsolutePath());
+                cmd.add("-node"); cmd.add("arktalk-" + selfId);
+                cmd.add("-token"); cmd.add(String.valueOf(numToken));
+                ProcessBuilder pb = new ProcessBuilder(cmd);
                 pb.directory(workDir);
                 pb.redirectErrorStream(true);
                 op2pProc = pb.start();
