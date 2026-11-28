@@ -33,9 +33,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 
 import fi.iki.elonen.NanoHTTPD;
@@ -1499,11 +1503,14 @@ public class Bridge extends NanoWSD {
 
     // ---------- 自动更新（只认 stable.json 里 stable=true 的版本） ----------
     private static final String UPDATE_URL = "https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json";
-    // 公告牌多线路：并发测速，谁快用谁；国内 raw 卡住时自动走 jsdelivr/ghproxy
+    // 公告牌多线路：并发测速，谁快用谁；国内 raw 卡住时自动走 jsdelivr/ghproxy。
+    // 经验：raw 在国内 DNS 阶段常卡死（HttpURLConnection 的超时对 DNS 无效），
+    // 所以健康镜像（jsdelivr/ghproxy）排前面，raw 垫底，配合应用层硬超时兜底。
     private static final String[] UPDATE_URLS = {
-        "https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json",
         "https://cdn.jsdelivr.net/gh/panxian-AI/arktalk@main/stable.json",
-        "https://ghproxy.net/https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json"
+        "https://ghproxy.net/https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json",
+        "https://cdn.jsdelivr.net/gh/panxian-AI/arktalk@main/stable.json?x=1",
+        "https://raw.githubusercontent.com/panxian-AI/arktalk/main/stable.json"
     };
     private static final String APK_NAME = "arktalk-update.apk";
     private static final String APK_BACKUP = "arktalk-backup.apk";
@@ -1533,8 +1540,10 @@ public class Bridge extends NanoWSD {
         java.net.HttpURLConnection c = null;
         for (int i = 0; i < 5; i++) {
             c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(15000);
+            // 缩短到 8s：DNS 卡死的线路快速失败，把时间留给健康镜像；
+            // 真正兜底靠 httpGetFastest 的应用层硬超时（DNS 阶段 socket 超时不生效）。
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(8000);
             c.setRequestProperty("User-Agent", "ArkTalk-Updater");
             int code = c.getResponseCode();
             if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
@@ -1554,28 +1563,52 @@ public class Bridge extends NanoWSD {
     }
 
     /**
-     * 多线路并发测速：所有线路同时请求，谁先成功返回用谁（=最快线路），其余取消。
-     * 每条线路自身有 15s 连接/读超时；invokeAny 只取第一个成功结果，不会永远 pending。
+     * 多线路并发测速：所有线路同时请求，谁先成功返回用谁（=最快线路）。
+     *
+     * 关键修复（0.6.7）：旧版用 invokeAny(22s)，但 Android 的 HttpURLConnection 在
+     * DNS 解析阶段不受 setConnectTimeout 约束——raw 域名在国内 DNS 卡死时，
+     * 该线程永久 pending，invokeAny 干等到 22s 才抛「所有线路均超时」，用户看到
+     * 「检查中…」转圈很久后失败。改为：
+     *   1) 守护线程跑每条线路（卡死的线程不阻止应用退出/卡住主流程）；
+     *   2) 应用层硬超时 12s 到点即返回，用 CompletionService 取第一个成功结果；
+     *   3) 健康镜像排前面 + 单线路 8s socket 超时，命中率与速度都提升。
      */
     private volatile String lastUpdateSource = "";
     private String httpGetFastest(String[] urls) throws Exception {
         if (urls == null || urls.length == 0) throw new Exception("没有可用线路");
-        ExecutorService racers = Executors.newFixedThreadPool(urls.length);
+        final long hardDeadline = System.currentTimeMillis() + 12000; // 应用层硬超时 12s
+        // 守护线程工厂：DNS 卡死的线程不会阻止应用退出/卡住主流程
+        ThreadFactory daemon = r -> { Thread t = new Thread(r, "ark-upd"); t.setDaemon(true); return t; };
+        ExecutorService pool = Executors.newFixedThreadPool(urls.length, daemon);
+        CompletionService<String> cs = new ExecutorCompletionService<>(pool);
+        final java.util.List<String> errs = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
         try {
-            java.util.List<java.util.concurrent.Callable<String>> tasks = new java.util.ArrayList<>();
             for (final String u : urls) {
-                tasks.add(() -> {
+                cs.submit(() -> {
                     String s = httpGetString(u + (u.contains("?") ? "&" : "?") + "t=" + System.currentTimeMillis());
                     try { lastUpdateSource = new java.net.URL(u).getHost(); } catch (Throwable ignore) { lastUpdateSource = u; }
                     return s;
                 });
             }
-            // 外层硬超时：即使所有线路都在 DNS 阶段卡住，22s 后强制放弃
-            return racers.invokeAny(tasks, 22, TimeUnit.SECONDS);
-        } catch (java.util.concurrent.TimeoutException te) {
-            throw new Exception("所有线路均超时（22s）");
+            int remaining = urls.length;
+            while (remaining > 0) {
+                long left = hardDeadline - System.currentTimeMillis();
+                if (left <= 0) break;
+                Future<String> f = cs.poll(left, TimeUnit.MILLISECONDS); // 等到硬超时为止
+                if (f == null) break;
+                remaining--;
+                try {
+                    String s = f.get();
+                    if (s != null && s.trim().startsWith("{")) return s; // 第一个成功返回
+                } catch (Throwable e) {
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    errs.add(String.valueOf(cause.getMessage()));
+                }
+            }
+            String detail = errs.isEmpty() ? "无响应" : errs.get(0);
+            throw new Exception("所有线路均超时或失败（12s）：" + detail);
         } finally {
-            racers.shutdownNow();
+            pool.shutdownNow();
         }
     }
 
@@ -1620,12 +1653,13 @@ public class Bridge extends NanoWSD {
         } catch (Throwable e) { return new J().put("ok", false).put("error", e.getMessage()); }
     }
 
-    /** 单线路下载到 dest（跟随重定向），返回字节数。 */
+    /** 单线路下载到 dest（跟随重定向），返回字节数。带总时长硬超时，防 DNS 卡死永久 pending。 */
     private long downloadOne(String url, File dest) throws Exception {
+        final long deadline = System.currentTimeMillis() + 70000; // 单线路总硬超时 70s
         java.net.HttpURLConnection c = null;
         for (int i = 0; i < 5; i++) {
             c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-            c.setConnectTimeout(20000); c.setReadTimeout(60000);
+            c.setConnectTimeout(10000); c.setReadTimeout(20000); // 读到数据块间 20s，整体由 deadline 兜底
             c.setRequestProperty("User-Agent", "ArkTalk-Updater");
             int code = c.getResponseCode();
             if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
@@ -1638,8 +1672,18 @@ public class Bridge extends NanoWSD {
         InputStream in = c.getInputStream();
         OutputStream out = new FileOutputStream(dest);
         byte[] buf = new byte[16384]; int len; long total = 0;
-        while ((len = in.read(buf)) > 0) { out.write(buf, 0, len); total += len; }
-        out.close(); in.close(); c.disconnect();
+        try {
+            while ((len = in.read(buf)) > 0) {
+                out.write(buf, 0, len); total += len;
+                if (System.currentTimeMillis() > deadline) { // 应用层硬超时（DNS/卡速都兜底）
+                    throw new Exception("下载超时（70s）");
+                }
+            }
+        } finally {
+            try { out.close(); } catch (Throwable ignore) { }
+            try { in.close(); } catch (Throwable ignore) { }
+            try { c.disconnect(); } catch (Throwable ignore) { }
+        }
         return total;
     }
 
@@ -1660,12 +1704,14 @@ public class Bridge extends NanoWSD {
             if (curApk.exists()) {
                 java.nio.file.Files.copy(curApk.toPath(), new File(dir, APK_BACKUP).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
-            // 多线路下载：GitHub 直连 + 代理镜像，逐条尝试，谁通用谁
+            // 多线路下载：国内 GitHub 直连 DNS 常卡死，代理镜像排前面、直连垫底，逐条尝试谁通用谁
             java.util.List<String> urls = new java.util.ArrayList<>();
-            urls.add(url);
             if (url.startsWith("https://github.com/")) {
                 urls.add("https://ghproxy.net/" + url);
                 urls.add("https://gh-proxy.com/" + url);
+                urls.add(url);
+            } else {
+                urls.add(url);
             }
             long total = 0; String lastErr = "";
             for (String candidate : urls) {
