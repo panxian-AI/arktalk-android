@@ -432,6 +432,20 @@ public class Bridge extends NanoWSD {
             if (!uiToken.equals(param(session, "token"))) return notFound();
             return upload(session);
         }
+        // 引用媒体服务：转发出去的图片/语音/视频（file_id 引用）与本机已下载文件都从这里出
+        if (uri.startsWith("/api/file/")) {
+            if (!uiToken.equals(param(session, "token"))) return notFound();
+            String fid = uri.substring("/api/file/".length());
+            java.io.File f = localFileFor(fid);
+            if (f == null) return notFound();
+            try {
+                Response r = newFixedLengthResponse(Response.Status.OK, mimeOf(f.getName()), new java.io.FileInputStream(f), f.length());
+                r.addHeader("Cache-Control", "private, max-age=3600");
+                return r;
+            } catch (Throwable e) {
+                return notFound();
+            }
+        }
         if ("/ws".equals(uri)) return super.serve(session);
         String path = "/".equals(uri) ? "index.html" : uri.substring(1);
         if (path.contains("..")) return notFound();
@@ -445,6 +459,40 @@ public class Bridge extends NanoWSD {
 
     private Response notFound() {
         return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "not found");
+    }
+
+    /** fid → 本机文件（filesDir 直存 或 已下载副本），无则 null。 */
+    private java.io.File localFileFor(String fid) {
+        if (fid == null || fid.isEmpty() || fid.length() < 8 || fid.length() > 40) return null;
+        if (fid.contains("..") || fid.contains("/") || fid.contains("\\")) return null;
+        java.io.File a = new java.io.File(filesDir, fid);
+        if (a.exists()) return a;
+        JSONObject done = downloadsDone.get(fid);
+        String p = done == null ? "" : done.optString("path", "");
+        if (p.isEmpty()) return null;
+        java.io.File f = p.startsWith("content://") ? null : new java.io.File(p);
+        return (f != null && f.exists()) ? f : null;
+    }
+
+    /** dataURL MIME → 扩展名（内嵌媒体落盘用） */
+    private static String extOfMime(String mime) {
+        if (mime == null) return "";
+        switch (mime) {
+            case "image/png": return ".png";
+            case "image/jpeg": case "image/jpg": return ".jpg";
+            case "image/gif": return ".gif";
+            case "image/webp": return ".webp";
+            case "image/bmp": return ".bmp";
+            case "audio/webm": return ".webm";
+            case "audio/mp4": return ".m4a";
+            case "audio/ogg": return ".ogg";
+            case "audio/mpeg": return ".mp3";
+            case "audio/wav": return ".wav";
+            case "audio/aac": return ".aac";
+            case "video/mp4": return ".mp4";
+            case "video/webm": return ".webm";
+            default: return "";
+        }
     }
 
     private static String param(IHTTPSession session, String key) {
@@ -705,6 +753,7 @@ public class Bridge extends NanoWSD {
             case "send-private": return sendPrivate(p);
             case "send-to-group": return sendToGroup(p);
             case "forward-messages": return forwardMessages(p);
+            case "file-state": { String fid = p.optString("fileId", "").trim(); J s = new J(); s.put("local", localFileFor(fid) != null); return s; }
             case "send-file": return sendFile(p);
             case "pick-file": return startPick(p);
             case "open-location": return openLocation(p);
@@ -1486,7 +1535,7 @@ public class Bridge extends NanoWSD {
         JSONArray items = p.optJSONArray("items");
         if (items == null || items.length() == 0) throw new Exception("没有可转发的消息");
         boolean isGroup = p.has("groupId") && !p.isNull("groupId");
-        int maxItems = 50;
+        int maxItems = 200;
         JSONArray prepared = new JSONArray();
         java.util.List<String> skipped = new ArrayList<>();
         for (int i = 0; i < items.length() && i < maxItems; i++) {
@@ -1496,47 +1545,89 @@ public class Bridge extends NanoWSD {
             if (segs == null || segs.length() == 0) continue;
             boolean ok = true;
             String badName = "";
+            JSONArray newSegs = new JSONArray();
             for (int j = 0; j < segs.length(); j++) {
                 JSONObject seg = segs.optJSONObject(j);
-                if (seg == null || !"file".equals(seg.optString("type"))) continue;
+                if (seg == null) { newSegs.put(seg); continue; }
+                String stype = seg.optString("type", "");
+                if (!"file".equals(stype) && !"image".equals(stype) && !"record".equals(stype) && !"video".equals(stype)) {
+                    newSegs.put(seg); continue;
+                }
                 JSONObject d = seg.optJSONObject("data");
-                if (d == null) continue;
+                if (d == null) { newSegs.put(seg); continue; }
+                // 已是引用（file_id）：确保本机可服务；内嵌 base64：落成文件引用（接收方打开时自动拉取）
+                String url = d.optString("url", "");
+                String file = d.optString("file", "");
+                boolean inline = url.startsWith("data:") || file.startsWith("base64://");
                 String fid = d.optString("file_id", "").trim();
-                if (fid.isEmpty()) continue;
-                File local = new File(filesDir, fid);
-                if (!local.exists()) {
-                    JSONObject done = downloadsDone.get(fid);
-                    String srcPath = done == null ? "" : done.optString("path", "");
-                    if (srcPath.isEmpty()) { ok = false; badName = d.optString("name", "文件"); break; }
+                if (fid.isEmpty() && !inline) { newSegs.put(seg); continue; }
+                JSONObject dd = new JSONObject(d.toString());
+                if (fid.isEmpty()) {
+                    // 解码内嵌内容 → filesDir/<fid> + outFiles，改写 seg 为引用
                     try {
-                        java.io.InputStream in;
-                        if (srcPath.startsWith("content://")) {
-                            in = ctx.getContentResolver().openInputStream(android.net.Uri.parse(srcPath));
-                            if (in == null) throw new Exception("无法读取已保存文件");
+                        String b64;
+                        if (url.startsWith("data:")) {
+                            int k = url.indexOf("base64,");
+                            if (k < 0) throw new Exception("无法识别的内嵌格式");
+                            b64 = url.substring(k + "base64,".length());
                         } else {
-                            in = new java.io.FileInputStream(srcPath);
+                            b64 = file.substring("base64://".length());
                         }
-                        java.io.FileOutputStream out = new java.io.FileOutputStream(local);
-                        byte[] buf = new byte[8192];
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                        out.close();
-                        in.close();
+                        byte[] bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+                        if (bytes.length == 0) throw new Exception("空内容");
+                        fid = java.util.UUID.randomUUID().toString();
+                        java.io.FileOutputStream fo = new java.io.FileOutputStream(new File(filesDir, fid));
+                        fo.write(bytes);
+                        fo.close();
+                        String nm = d.optString("name", "");
+                        if (nm.isEmpty()) nm = stype + extOfMime(url.startsWith("data:") ? url.substring(5, Math.max(5, url.indexOf(';'))) : "");
+                        dd.put("file_id", fid).put("name", nm).put("size", bytes.length).put("ref", 1);
+                        dd.remove("url");
+                        dd.remove("file");
+                        outFiles.put(fid, new J().put("name", nm).put("size", (long) bytes.length));
+                        saveOutRegistry();
                     } catch (Throwable e) {
                         ok = false;
-                        badName = d.optString("name", "文件");
+                        badName = d.optString("name", "媒体");
                         break;
                     }
-                    outFiles.put(fid, new J().put("name", d.optString("name", "文件")).put("size", local.length()));
-                    saveOutRegistry();
-                } else if (!outFiles.containsKey(fid)) {
-                    outFiles.put(fid, new J().put("name", d.optString("name", "文件")).put("size", local.length()));
-                    saveOutRegistry();
+                } else {
+                    File local = new File(filesDir, fid);
+                    if (!local.exists()) {
+                        JSONObject done = downloadsDone.get(fid);
+                        String srcPath = done == null ? "" : done.optString("path", "");
+                        if (srcPath.isEmpty()) { ok = false; badName = d.optString("name", "文件"); break; }
+                        try {
+                            java.io.InputStream in;
+                            if (srcPath.startsWith("content://")) {
+                                in = ctx.getContentResolver().openInputStream(android.net.Uri.parse(srcPath));
+                                if (in == null) throw new Exception("无法读取已保存文件");
+                            } else {
+                                in = new java.io.FileInputStream(srcPath);
+                            }
+                            java.io.FileOutputStream out = new java.io.FileOutputStream(local);
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            out.close();
+                            in.close();
+                        } catch (Throwable e) {
+                            ok = false;
+                            badName = d.optString("name", "文件");
+                            break;
+                        }
+                        outFiles.put(fid, new J().put("name", d.optString("name", "文件")).put("size", local.length()));
+                        saveOutRegistry();
+                    } else if (!outFiles.containsKey(fid)) {
+                        outFiles.put(fid, new J().put("name", d.optString("name", "文件")).put("size", local.length()));
+                        saveOutRegistry();
+                    }
                 }
+                newSegs.put(new J().put("type", stype).put("data", dd));
             }
             if (!ok) { skipped.add(badName); continue; }
             prepared.put(new J().put("sender_name", it.optString("sender_name", ""))
-                    .put("time", it.optLong("time")).put("segs", segs));
+                    .put("time", it.optLong("time")).put("segs", newSegs));
         }
         if (prepared.length() == 0) {
             throw new Exception("文件尚未保存到本机，无法转发：" + String.join("、", new java.util.HashSet<>(skipped)));
