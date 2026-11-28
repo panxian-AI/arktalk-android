@@ -704,6 +704,7 @@ public class Bridge extends NanoWSD {
             case "create-group": return createGroup(p);
             case "send-private": return sendPrivate(p);
             case "send-to-group": return sendToGroup(p);
+            case "forward-messages": return forwardMessages(p);
             case "send-file": return sendFile(p);
             case "pick-file": return startPick(p);
             case "open-location": return openLocation(p);
@@ -1473,6 +1474,97 @@ public class Bridge extends NanoWSD {
         JSONArray segs = p.optJSONArray("segs") == null ? new JSONArray() : p.optJSONArray("segs");
         if (segs.length() == 0) throw new Exception("空消息");
         return sendToPeerPersist(uid, segs);
+    }
+
+    /**
+     * 转发消息：mode='one' 逐条按原样重发；mode='merged' 打成一条合并转发卡片（type:'forward'）。
+     * 文件归属：file seg 的内容由 filesDir/<fid> 服务——自己发过的直接可用；接收的文件若已保存，
+     * 转发前把下载副本复制进 filesDir 并注册 outFiles（第三人下载时向转发者拉取）。未保存的文件跳过并回报。
+     */
+    private JSONObject forwardMessages(JSONObject p) throws Exception {
+        String mode = p.optString("mode", "one");
+        JSONArray items = p.optJSONArray("items");
+        if (items == null || items.length() == 0) throw new Exception("没有可转发的消息");
+        boolean isGroup = p.has("groupId") && !p.isNull("groupId");
+        int maxItems = 50;
+        JSONArray prepared = new JSONArray();
+        java.util.List<String> skipped = new ArrayList<>();
+        for (int i = 0; i < items.length() && i < maxItems; i++) {
+            JSONObject it = items.optJSONObject(i);
+            if (it == null) continue;
+            JSONArray segs = it.optJSONArray("segs");
+            if (segs == null || segs.length() == 0) continue;
+            boolean ok = true;
+            String badName = "";
+            for (int j = 0; j < segs.length(); j++) {
+                JSONObject seg = segs.optJSONObject(j);
+                if (seg == null || !"file".equals(seg.optString("type"))) continue;
+                JSONObject d = seg.optJSONObject("data");
+                if (d == null) continue;
+                String fid = d.optString("file_id", "").trim();
+                if (fid.isEmpty()) continue;
+                File local = new File(filesDir, fid);
+                if (!local.exists()) {
+                    JSONObject done = downloadsDone.get(fid);
+                    String srcPath = done == null ? "" : done.optString("path", "");
+                    if (srcPath.isEmpty()) { ok = false; badName = d.optString("name", "文件"); break; }
+                    try {
+                        java.io.InputStream in;
+                        if (srcPath.startsWith("content://")) {
+                            in = ctx.getContentResolver().openInputStream(android.net.Uri.parse(srcPath));
+                            if (in == null) throw new Exception("无法读取已保存文件");
+                        } else {
+                            in = new java.io.FileInputStream(srcPath);
+                        }
+                        java.io.FileOutputStream out = new java.io.FileOutputStream(local);
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        out.close();
+                        in.close();
+                    } catch (Throwable e) {
+                        ok = false;
+                        badName = d.optString("name", "文件");
+                        break;
+                    }
+                    outFiles.put(fid, new J().put("name", d.optString("name", "文件")).put("size", local.length()));
+                    saveOutRegistry();
+                } else if (!outFiles.containsKey(fid)) {
+                    outFiles.put(fid, new J().put("name", d.optString("name", "文件")).put("size", local.length()));
+                    saveOutRegistry();
+                }
+            }
+            if (!ok) { skipped.add(badName); continue; }
+            prepared.put(new J().put("sender_name", it.optString("sender_name", ""))
+                    .put("time", it.optLong("time")).put("segs", segs));
+        }
+        if (prepared.length() == 0) {
+            throw new Exception("文件尚未保存到本机，无法转发：" + String.join("、", new java.util.HashSet<>(skipped)));
+        }
+        int sent;
+        boolean queued = false;
+        if ("merged".equals(mode)) {
+            JSONArray segs = new JSONArray().put(new J().put("type", "forward").put("data", new J().put("items", prepared)));
+            if (isGroup) sendToGroup(new J().put("groupId", p.optLong("groupId")).put("message", segs));
+            else {
+                JSONObject r = sendToPeerPersist(p.optLong("userId"), segs);
+                queued = r != null && r.optBoolean("queued", false);
+            }
+            sent = 1;
+        } else {
+            sent = 0;
+            for (int i = 0; i < prepared.length(); i++) {
+                JSONObject it = prepared.optJSONObject(i);
+                JSONArray itSegs = it.optJSONArray("segs");
+                if (isGroup) sendToGroup(new J().put("groupId", p.optLong("groupId")).put("message", itSegs));
+                else {
+                    JSONObject r = sendToPeerPersist(p.optLong("userId"), itSegs);
+                    queued = queued || (r != null && r.optBoolean("queued", false));
+                }
+                sent++;
+            }
+        }
+        return new J().put("sent", sent).put("skipped", new JSONArray(skipped)).put("queued", queued);
     }
 
     private JSONObject sendFile(JSONObject p) throws Exception {
