@@ -1877,7 +1877,7 @@ public class Bridge extends NanoWSD {
 
     /** 单线路下载到 dest（跟随重定向），返回字节数。带总时长硬超时，防 DNS 卡死永久 pending。 */
     private long downloadOne(String url, File dest) throws Exception {
-        final long deadline = System.currentTimeMillis() + 70000; // 单线路总硬超时 70s
+        final long deadline = System.currentTimeMillis() + 240000; // 单线路总硬超时 240s（4.9MB APK 在 ~35KB/s 慢速镜像下也能下完）
         java.net.HttpURLConnection c = null;
         for (int i = 0; i < 5; i++) {
             c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
@@ -1898,7 +1898,7 @@ public class Bridge extends NanoWSD {
             while ((len = in.read(buf)) > 0) {
                 out.write(buf, 0, len); total += len;
                 if (System.currentTimeMillis() > deadline) { // 应用层硬超时（DNS/卡速都兜底）
-                    throw new Exception("下载超时（70s）");
+                    throw new Exception("下载超时（240s）");
                 }
             }
         } finally {
