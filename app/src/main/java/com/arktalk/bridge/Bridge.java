@@ -66,6 +66,8 @@ public class Bridge extends NanoWSD {
     public J profile;                          // {accountId, nickname, avatar}
     public final JSONArray localFriends = new JSONArray();
     public final JSONArray localGroups = new JSONArray();
+    public final JSONArray friendRequests = new JSONArray(); // 好友申请 [{id,from,name,message,time,direction,status}]
+    private final java.util.Set<String> tempRelayIds = new java.util.HashSet<>(); // 申请期间临时隧道账号
     public String openp2pToken = "";           // 当前生效的跨网穿透令牌
     public JSONArray openp2pTokens = new JSONArray(); // 保存的多个令牌 [{id,name,token}]
 
@@ -220,6 +222,19 @@ public class Bridge extends NanoWSD {
                        .put("DstPort", p2pPort).put("DstHost", "localhost")
                        .put("Enabled", 1); // 不写默认是 0（禁用）！Go 零值
                     apps.put(app);
+                }
+                // 好友申请期间的临时隧道账号（不写入联系人）：追加分配端口
+                int port = 13100 + localFriends.length();
+                synchronized (tempRelayIds) {
+                    for (String tid : tempRelayIds) {
+                        if (friendIds.contains(tid)) continue;
+                        friendIds.add(tid);
+                        J app = new J();
+                        app.put("AppName", "arktalk-f" + tid).put("Protocol", "tcp")
+                           .put("SrcPort", port++).put("PeerNode", "arktalk-" + tid)
+                           .put("DstPort", p2pPort).put("DstHost", "localhost").put("Enabled", 1);
+                        apps.put(app);
+                    }
                 }
                 J network = new J();
                 // OpenP2P v3 的 Token 是 uint64 数值类型（json 严格解析，字符串会导致整个 config.json 加载失败）
@@ -676,6 +691,10 @@ public class Bridge extends NanoWSD {
         switch (name) {
             case "set-profile": return setProfile(p);
             case "add-friend": return addFriend(p);
+            case "set-remark": return setRemark(p);
+            case "send-friend-request": return sendFriendRequest(p);
+            case "list-friend-requests": return listFriendRequests();
+            case "respond-friend-request": return respondFriendRequest(p);
             case "remove-friend": return removeFriend(p);
             case "delete-message": return deleteMessage(p);
             case "remove-group": return removeGroup(p);
@@ -1197,6 +1216,140 @@ public class Bridge extends NanoWSD {
         broadcastHello();
         refreshRelay(); // 联系人变化 → 重建穿透隧道
         return new J().put("added", added).put("user_id", uid);
+    }
+
+    // ---------- 好友申请（单向发申请 + 对方同意；跨网靠 OpenP2P 临时隧道） ----------
+    /** 随时改备注（仅本机）。 */
+    private JSONObject setRemark(JSONObject p) throws Exception {
+        long uid = p.optLong("userId", -1);
+        JSONObject f = findFriend(uid);
+        if (f == null) throw new Exception("对方不在联系人列表");
+        f.put("remark", p.optString("remark", "").trim());
+        saveLocal(); broadcastHello();
+        return new J().put("ok", true).put("user_id", uid).put("remark", f.optString("remark", ""));
+    }
+
+    /** 发出好友申请：临时纳入对方账号隧道，发一条 friend-request 控制消息。 */
+    private JSONObject sendFriendRequest(JSONObject p) throws Exception {
+        long uid;
+        try { uid = Long.parseLong(p.optString("userId", "").trim()); }
+        catch (Exception e) { throw new Exception("请输入有效的对方账号（数字）"); }
+        if (uid <= 0) throw new Exception("请输入有效的对方账号（数字）");
+        if (uid == profile.optLong("accountId")) throw new Exception("不能添加自己");
+        if (findFriend(uid) != null) throw new Exception("对方已在联系人列表");
+        for (int i = 0; i < friendRequests.length(); i++) {
+            JSONObject r = friendRequests.optJSONObject(i);
+            if (r != null && r.optLong("from") == uid && "out".equals(r.optString("direction")) && "pending".equals(r.optString("status"))) {
+                return new J().put("ok", true).put("duplicate", true);
+            }
+        }
+        synchronized (tempRelayIds) { tempRelayIds.add(String.valueOf(uid)); }
+        refreshRelay();
+        String id = "fr_" + System.currentTimeMillis() + "_" + java.util.UUID.randomUUID().toString().substring(0, 6);
+        String name = p.optString("name", "").trim();
+        if (name.isEmpty()) name = profile.optString("nickname", "").trim();
+        JSONArray segs = new org.json.JSONArray();
+        segs.put(new J().put("type", "friend-request").put("id", id)
+                .put("from", String.valueOf(profile.optLong("accountId")))
+                .put("name", name).put("message", p.optString("message", "").trim()));
+        JSONObject envelope = link.send(String.valueOf(uid), segs);
+        friendRequests.put(new J().put("id", id).put("from", uid).put("name", name)
+                .put("message", p.optString("message", "").trim())
+                .put("time", System.currentTimeMillis() / 1000)
+                .put("direction", "out").put("status", "pending"));
+        saveLocal();
+        broadcast(new J().put("type", "friend-requests").put("requests", listFriendRequests().optJSONArray("requests")));
+        return new J().put("ok", true).put("queued", envelope.optBoolean("queued", false)).put("id", id);
+    }
+
+    private JSONObject listFriendRequests() {
+        JSONArray arr = new JSONArray();
+        for (int i = 0; i < friendRequests.length(); i++) {
+            JSONObject r = friendRequests.optJSONObject(i);
+            if (r == null) continue;
+            String dir = r.optString("direction", "");
+            if (dir.isEmpty()) dir = (r.optLong("from") == profile.optLong("accountId")) ? "out" : "in";
+            arr.put(new J().put("id", r.optString("id", "")).put("from", r.optLong("from"))
+                    .put("name", r.optString("name", "")).put("message", r.optString("message", ""))
+                    .put("time", r.optLong("time")).put("direction", dir).put("status", r.optString("status", "")));
+        }
+        return new J().put("requests", arr);
+    }
+
+    private JSONObject respondFriendRequest(JSONObject p) throws Exception {
+        String id = p.optString("id", "");
+        boolean accept = p.optBoolean("accept", false);
+        JSONObject req = null;
+        for (int i = 0; i < friendRequests.length(); i++) {
+            JSONObject r = friendRequests.optJSONObject(i);
+            if (r != null && id.equals(r.optString("id")) && "in".equals(r.optString("direction"))) { req = r; break; }
+        }
+        if (req == null) throw new Exception("申请不存在或已处理");
+        req.put("status", accept ? "accepted" : "rejected");
+        long uid = req.optLong("from");
+        if (accept) {
+            if (findFriend(uid) == null) {
+                localFriends.put(new J().put("user_id", uid)
+                        .put("nickname", req.optString("name", "")).put("remark", req.optString("name", ""))
+                        .put("endpoint", "").put("avatar", ""));
+            }
+            synchronized (tempRelayIds) { tempRelayIds.add(String.valueOf(uid)); }
+            refreshRelay();
+            JSONArray segs = new org.json.JSONArray();
+            segs.put(new J().put("type", "friend-accept").put("id", id)
+                    .put("from", String.valueOf(profile.optLong("accountId")))
+                    .put("name", profile.optString("nickname", "")));
+            link.send(String.valueOf(uid), segs);
+            try { link.pushProfile(String.valueOf(uid), profile); } catch (Throwable ignore) { }
+        } else {
+            synchronized (tempRelayIds) { tempRelayIds.remove(String.valueOf(uid)); }
+            refreshRelay();
+        }
+        saveLocal(); broadcastHello();
+        broadcast(new J().put("type", "friend-requests").put("requests", listFriendRequests().optJSONArray("requests")));
+        return new J().put("ok", true).put("accepted", accept);
+    }
+
+    private void onFriendAccept(String from, JSONObject seg) {
+        JSONObject req = null;
+        for (int i = 0; i < friendRequests.length(); i++) {
+            JSONObject r = friendRequests.optJSONObject(i);
+            if (r != null && seg.optString("id", "").equals(r.optString("id")) && "out".equals(r.optString("direction"))) { req = r; break; }
+        }
+        if (req != null) { try { req.put("status", "accepted"); } catch (Throwable ignore) { } }
+        long uid;
+        try { uid = Long.parseLong(from); } catch (Exception e) { return; }
+        if (findFriend(uid) == null) {
+            localFriends.put(new J().put("user_id", uid)
+                    .put("nickname", seg.optString("name", "")).put("remark", seg.optString("name", ""))
+                    .put("endpoint", "").put("avatar", ""));
+        }
+        synchronized (tempRelayIds) { tempRelayIds.remove(String.valueOf(uid)); }
+        saveLocal(); broadcastHello(); refreshRelay();
+        broadcast(new J().put("type", "friend-requests").put("requests", listFriendRequests().optJSONArray("requests")));
+        listener.log("账号 " + from + " 同意了你的好友申请", "info");
+    }
+
+    private void onFriendRequest(String from, JSONObject seg) {
+        long uid;
+        try { uid = Long.parseLong(from); } catch (Exception e) { return; }
+        if (uid == profile.optLong("accountId")) return;
+        if (findFriend(uid) != null) return;
+        String id = seg.optString("id", "fr_" + System.currentTimeMillis());
+        for (int i = 0; i < friendRequests.length(); i++) {
+            JSONObject r = friendRequests.optJSONObject(i);
+            if (r != null && id.equals(r.optString("id"))) return;
+        }
+        friendRequests.put(new J().put("id", id).put("from", uid)
+                .put("name", seg.optString("name", "账号 " + uid)).put("message", seg.optString("message", ""))
+                .put("time", System.currentTimeMillis() / 1000).put("direction", "in").put("status", "pending"));
+        synchronized (tempRelayIds) { tempRelayIds.add(String.valueOf(uid)); }
+        refreshRelay();
+        saveLocal();
+        JSONArray reqArr = listFriendRequests().optJSONArray("requests");
+        JSONObject latest = reqArr != null && reqArr.length() > 0 ? reqArr.optJSONObject(reqArr.length() - 1) : null;
+        broadcast(new J().put("type", "friend-request-new").put("request", latest).put("requests", reqArr));
+        listener.log("收到账号 " + uid + " 的好友申请", "info");
     }
 
     private JSONObject removeFriend(JSONObject p) throws Exception {
@@ -2054,8 +2207,17 @@ public class Bridge extends NanoWSD {
     }
 
     // ---------- P2P 事件 ----------
-    /** 收到对方设备的消息：只有手动添加过的联系人才收（完全独立，不认陌生人）。 */
+    /** 收到对方设备的消息：好友申请/同意控制消息优先处理（可来自非联系人），其余只认联系人。 */
     private void onPeerMessage(PeerLink.PeerMsg m) {
+        if (m.segs != null && m.segs.length() > 0) {
+            Object firstObj = m.segs.opt(0);
+            if (firstObj instanceof JSONObject) {
+                JSONObject first = (JSONObject) firstObj;
+                String ct = first.optString("type", "");
+                if ("friend-request".equals(ct)) { onFriendRequest(m.from, first); return; }
+                if ("friend-accept".equals(ct)) { onFriendAccept(m.from, first); return; }
+            }
+        }
         String key = "p" + m.from;
         JSONObject contact = findFriendByStringId(m.from);
         if (contact == null) { listener.log("忽略来自未知账号 " + m.from + " 的消息", "warn"); return; }
@@ -2305,8 +2467,10 @@ public class Bridge extends NanoWSD {
             }
             JSONArray friends = j.optJSONArray("localFriends");
             JSONArray groups = j.optJSONArray("localGroups");
+            JSONArray reqs = j.optJSONArray("friendRequests");
             if (friends != null) for (int i = 0; i < friends.length(); i++) localFriends.put(friends.get(i));
             if (groups != null) for (int i = 0; i < groups.length(); i++) localGroups.put(groups.get(i));
+            if (reqs != null) for (int i = 0; i < reqs.length(); i++) friendRequests.put(reqs.get(i));
             openp2pToken = j.optString("openp2pToken", "");
             JSONArray saved = j.optJSONArray("openp2pTokens");
             openp2pTokens = new JSONArray();
@@ -2323,6 +2487,7 @@ public class Bridge extends NanoWSD {
     private void saveLocal() {
         try {
             J j = new J().put("profile", profile).put("localFriends", localFriends).put("localGroups", localGroups)
+                    .put("friendRequests", friendRequests)
                     .put("openp2pToken", openp2pToken).put("openp2pTokens", openp2pTokens);
             writeFile(localPath(), j.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) { listener.log("本机数据保存失败：" + e.getMessage(), "warn"); }
@@ -2387,6 +2552,7 @@ public class Bridge extends NanoWSD {
                 .put("self", profile)
                 .put("friends", localFriends)
                 .put("groups", localGroups)
+                .put("friendRequests", listFriendRequests().optJSONArray("requests"))
                 .put("chats", chatSummaries())
                 .put("peers", link.onlineMap());
         return p;
