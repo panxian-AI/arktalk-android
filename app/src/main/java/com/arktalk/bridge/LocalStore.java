@@ -158,4 +158,71 @@ public class LocalStore {
         }
         return null;
     }
+
+    /**
+     * 本机物理删除消息（仅删本机记录，不影响对方设备）。与桌面端 store.js deleteMessages 同语义。
+     * @param messageId 非空时只删这一条（优先）
+     * @param sent      删本机发出的（self_sent=true）
+     * @param received  删收到的（self_sent=false）
+     * @return 实际删除条数
+     */
+    public synchronized int deleteMessages(String chatKey, String messageId, boolean sent, boolean received) {
+        File f = file(chatKey);
+        if (!f.exists()) return 0;
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) lines.add(line);
+        } catch (Exception e) {
+            return 0;
+        }
+        boolean byId = messageId != null && !messageId.isEmpty();
+        List<String> kept = new ArrayList<>();
+        int deleted = 0;
+        for (String s : lines) {
+            if (s.trim().isEmpty()) continue;
+            JSONObject rec;
+            try { rec = new JSONObject(s); } catch (Exception e) { kept.add(s); continue; }
+            boolean hit = false;
+            if (byId) {
+                hit = messageId.equals(rec.optString("message_id", ""));
+            } else if (sent || received) {
+                boolean mine = rec.optBoolean("self_sent", false);
+                hit = (mine && sent) || (!mine && received);
+            }
+            if (hit) { deleted++; continue; }
+            kept.add(s);
+        }
+        if (deleted == 0) return 0;
+        // 关闭追加句柄（文件即将被整文件重写，旧 fd 指向旧 inode，必须丢弃）
+        FileOutputStream fd = fds.remove(chatKey);
+        if (fd != null) { try { fd.close(); } catch (Exception ignore) { } }
+        // 全文件重写（临时文件 + rename）
+        try {
+            File tmp = new File(f.getAbsolutePath() + ".tmp");
+            try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(tmp, false), StandardCharsets.UTF_8))) {
+                for (String s : kept) { w.write(s); w.newLine(); }
+            }
+            if (!tmp.renameTo(f)) {
+                // rename 失败时退回直接覆盖（Windows/部分文件系统 rename 到已存在文件会失败）
+                try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(f, false), StandardCharsets.UTF_8))) {
+                    for (String s : kept) { w.write(s); w.newLine(); }
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        } catch (Exception e) {
+            return 0;
+        }
+        // 重建去重集合：被删的 id 要移除，否则重新收到同 id 消息会被当成重复吞掉
+        Set<String> newIds = new HashSet<>();
+        for (String s : kept) {
+            try {
+                JSONObject j = new JSONObject(s);
+                if (j.has("message_id")) newIds.add(String.valueOf(j.get("message_id")));
+            } catch (Exception ignore) { }
+        }
+        ids.put(chatKey, newIds);
+        return deleted;
+    }
 }

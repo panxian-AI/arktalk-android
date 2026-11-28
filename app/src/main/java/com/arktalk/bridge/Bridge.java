@@ -673,6 +673,7 @@ public class Bridge extends NanoWSD {
             case "set-profile": return setProfile(p);
             case "add-friend": return addFriend(p);
             case "remove-friend": return removeFriend(p);
+            case "delete-message": return deleteMessage(p);
             case "remove-group": return removeGroup(p);
             case "create-group": return createGroup(p);
             case "send-private": return sendPrivate(p);
@@ -1196,6 +1197,7 @@ public class Bridge extends NanoWSD {
 
     private JSONObject removeFriend(JSONObject p) throws Exception {
         long uid = p.optLong("userId", -1);
+        String chatDelete = p.optString("chatDelete", "keep");
         int before = localFriends.length();
         JSONArray keptFriends = new JSONArray();
         for (int i = 0; i < localFriends.length(); i++) {
@@ -1219,10 +1221,29 @@ public class Bridge extends NanoWSD {
             }
             g.put("members", keptMembers);
         }
+        // 连带删除本机聊天记录（私聊 p<uid>）——只删本机，不影响对方
+        int deletedMessages = 0;
+        boolean sent = "all".equals(chatDelete) || "sent".equals(chatDelete);
+        boolean received = "all".equals(chatDelete) || "received".equals(chatDelete);
+        if (sent || received) {
+            try { deletedMessages = store.deleteMessages("p" + uid, "", sent, received); }
+            catch (Exception e) { android.util.Log.w("ArkTalk", "删聊天记录失败: " + e.getMessage()); }
+        }
         saveLocal();
         broadcastHello();
         refreshRelay();
-        return new J().put("removed", before != localFriends.length());
+        return new J().put("removed", before != localFriends.length()).put("deletedMessages", deletedMessages);
+    }
+
+    /** 本机删除单条消息（物理删除、不分是否已发出、仅删本机）。 */
+    private JSONObject deleteMessage(JSONObject p) throws Exception {
+        String chatKey = p.optString("chatKey", "");
+        String mid = p.optString("messageId", "");
+        if (!chatKey.matches("^[pg][0-9]+$")) throw new Exception("非法会话");
+        if (mid.isEmpty()) throw new Exception("缺少消息ID");
+        int deleted = store.deleteMessages(chatKey, mid, false, false);
+        if (deleted > 0) broadcast(new J().put("type", "message-deleted").put("chatKey", chatKey).put("messageId", mid));
+        return new J().put("deleted", deleted);
     }
 
     /** 删除本地群（仅本机移除；聊天记录保留）。 */
