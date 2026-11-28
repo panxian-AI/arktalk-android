@@ -711,6 +711,7 @@ public class Bridge extends NanoWSD {
             case "update-prepare": return updatePrepare(p);
             case "update-apply": return updateApply(p);
             case "update-skip": return updateSkip(p);
+            case "update-beta-unlock": return updateBetaUnlock(p);
             case "update-has-backup": return new J().put("ok", hasUpdateBackup());
             case "update-rollback": return updateRollback(p);
             case "peers": return new J().put("peers", link.onlineMap());
@@ -1770,7 +1771,8 @@ public class Bridge extends NanoWSD {
         catch (Throwable e) { return ""; }
     }
 
-    /** 检查公告牌：只有 stable=true 且版本更高才 available。 */
+    /** 检查公告牌：正式版 stable=true 且版本更高才 available；
+     *  测试版（beta 条目）仅在内测码解锁（本地哈希与 betaCodeHash 一致）后开放，与正式版取版本更高者。 */
     private JSONObject updateCheck(JSONObject p) {
         J j = new J();
         try {
@@ -1781,20 +1783,83 @@ public class Bridge extends NanoWSD {
             int vc = info.optInt("versionCode", 0);
             String cur = android.os.Build.VERSION.RELEASE; // 占位，下面用 versionName 覆盖
             try { cur = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName; } catch (Throwable ignore) { }
-            boolean available = stable && (cmpVer(ver, cur) > 0 || (vc > 0 && vc > currentVersionCode()));
-            String asset = info.optString("assets", "{}") instanceof String
-                ? new JSONObject(info.optString("assets", "{}")).optString("android", "")
-                : info.optJSONObject("assets") == null ? "" : info.optJSONObject("assets").optString("android", "");
-            j.put("current", cur).put("latest", ver).put("available", available)
-             .put("stable", stable).put("notes", info.optString("notes", ""))
-             .put("published", info.optString("published", "")).put("assetUrl", asset)
-             .put("skipped", ver.equals(skipVersion()))
+            int curVc = currentVersionCode();
+
+            // 内测通道：本地存过哈希且（公告牌没配哈希时保持解锁；配了则必须一致）
+            JSONObject beta = info.optJSONObject("beta");
+            String betaCodeHash = info.optString("betaCodeHash", "").toLowerCase();
+            String localHash = betaHash();
+            boolean unlocked = !localHash.isEmpty() && (betaCodeHash.isEmpty() || localHash.equals(betaCodeHash));
+
+            // 候选：正式版（版本号或 versionCode 更高）
+            JSONObject pick = new J();
+            boolean pickBeta = false;
+            if (stable && (cmpVer(ver, cur) > 0 || (vc > 0 && vc > curVc))) {
+                pick.put("version", ver).put("versionCode", vc).put("notes", info.optString("notes", ""))
+                 .put("published", info.optString("published", ""))
+                 .put("assetUrl", info.optString("assets", "{}") instanceof String
+                     ? new JSONObject(info.optString("assets", "{}")).optString("android", "")
+                     : info.optJSONObject("assets") == null ? "" : info.optJSONObject("assets").optString("android", ""));
+            }
+            // 候选：测试版（已解锁、条目存在、版本更高；与正式版取更高者）
+            if (unlocked && beta != null) {
+                String bver = beta.optString("version", "");
+                int bvc = beta.optInt("versionCode", 0);
+                boolean bNewer = (cmpVer(bver, cur) > 0 || (bvc > 0 && bvc > curVc));
+                boolean bHigher = pick.length() == 0 || (cmpVer(bver, pick.optString("version", "")) > 0 || (bvc > 0 && bvc > pick.optInt("versionCode", 0)));
+                if (bNewer && bHigher && !beta.optString("assets", "").equals("{}")) {
+                    String bass = beta.optString("assets", "{}") instanceof String
+                        ? new JSONObject(beta.optString("assets", "{}")).optString("android", "")
+                        : beta.optJSONObject("assets") == null ? "" : beta.optJSONObject("assets").optString("android", "");
+                    pick = new J().put("version", bver).put("versionCode", bvc)
+                     .put("notes", beta.optString("notes", "")).put("published", beta.optString("published", ""))
+                     .put("assetUrl", bass);
+                    pickBeta = true;
+                }
+            }
+            boolean available = pick.length() > 0 && !pick.optString("assetUrl", "").isEmpty();
+            j.put("current", cur).put("latest", pick.optString("version", ver)).put("available", available)
+             .put("channel", pickBeta ? "beta" : "stable")
+             .put("isBeta", pickBeta)
+             .put("stable", stable).put("notes", pick.optString("notes", ""))
+             .put("published", pick.optString("published", "")).put("assetUrl", pick.optString("assetUrl", ""))
+             .put("skipped", pick.optString("version", ver).equals(skipVersion()))
+             .put("betaUnlocked", unlocked)
+             .put("betaLatest", beta == null ? "" : beta.optString("version", ""))
              .put("canRollback", hasUpdateBackup())
              .put("source", lastUpdateSource);
             return j;
         } catch (Throwable e) {
             j.put("error", "检查失败：" + e.getMessage());
             return j;
+        }
+    }
+
+    /** 本地保存的内测通道解锁哈希（只存哈希，不存内测码原文）。 */
+    private String betaHash() {
+        try { return new String(java.nio.file.Files.readAllBytes(new File(dataDir, "beta-hash.txt").toPath()), StandardCharsets.UTF_8).trim().toLowerCase(); }
+        catch (Throwable e) { return ""; }
+    }
+
+    /** 内测资格代码校验：sha256(输入) 与公告牌 betaCodeHash 比对，通过则只存哈希。 */
+    private JSONObject updateBetaUnlock(JSONObject p) {
+        J j = new J();
+        try {
+            String code = p.optString("code", "").trim();
+            if (code.isEmpty()) return new J().put("ok", false).put("error", "请输入内测资格代码");
+            String txt = httpGetFastest(UPDATE_URLS);
+            JSONObject info = new JSONObject(txt);
+            String target = info.optString("betaCodeHash", "").toLowerCase();
+            if (target.isEmpty()) return new J().put("ok", false).put("error", "公告牌尚未配置内测通道");
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(code.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            if (!sb.toString().equalsIgnoreCase(target)) return new J().put("ok", false).put("error", "内测码不正确");
+            java.nio.file.Files.write(new File(dataDir, "beta-hash.txt").toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+            return new J().put("ok", true);
+        } catch (Throwable e) {
+            return new J().put("ok", false).put("error", "解锁失败：" + e.getMessage());
         }
     }
 
@@ -1844,7 +1909,7 @@ public class Bridge extends NanoWSD {
     private JSONObject updatePrepare(JSONObject p) {
         try {
             JSONObject chk = updateCheck(new J());
-            if (!chk.optBoolean("available", false)) throw new Exception("当前没有可用的正式更新");
+            if (!chk.optBoolean("available", false)) throw new Exception("当前没有可用的更新");
             String url = chk.optString("assetUrl", "");
             if (url.isEmpty()) throw new Exception("公告牌里没有安卓安装包地址");
             File dir = updateDir();
