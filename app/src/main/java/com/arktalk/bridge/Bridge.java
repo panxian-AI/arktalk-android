@@ -1749,6 +1749,7 @@ public class Bridge extends NanoWSD {
                 });
             }
             int remaining = urls.length;
+            java.util.List<JSONObject> boards = new java.util.ArrayList<>();
             while (remaining > 0) {
                 long left = hardDeadline - System.currentTimeMillis();
                 if (left <= 0) break;
@@ -1757,17 +1758,33 @@ public class Bridge extends NanoWSD {
                 remaining--;
                 try {
                     String s = f.get();
-                    if (s != null && s.trim().startsWith("{")) return s; // 第一个成功返回
+                    if (s != null && s.trim().startsWith("{")) boards.add(new JSONObject(s));
                 } catch (Throwable e) {
                     Throwable cause = e.getCause() != null ? e.getCause() : e;
                     errs.add(String.valueOf(cause.getMessage()));
                 }
             }
-            String detail = errs.isEmpty() ? "无响应" : errs.get(0);
-            throw new Exception("所有线路均超时或失败（12s）：" + detail);
+            if (boards.isEmpty()) {
+                String detail = errs.isEmpty() ? "无响应" : errs.get(0);
+                throw new Exception("所有线路均超时或失败（12s）：" + detail);
+            }
+            // 镜像缓存滞后会吐旧公告牌（实测 jsDelivr 滞后 10-60 分钟、ghproxy 5 分钟窗口）：
+            // 收齐所有成功线路后选内容最新的那份——任何一条新线都能穿透旧缓存，不再"谁快用谁"。
+            JSONObject best = boards.get(0);
+            for (JSONObject b : boards) if (boardScore(b) > boardScore(best)) best = b;
+            return best.toString();
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    /** 公告牌新旧评分：主键 max(stable,beta) 的 versionCode，次键 stable 的 versionCode，beta 清空视为更新状态。 */
+    private long boardScore(JSONObject b) {
+        int stableVc = b.optInt("versionCode", 0);
+        JSONObject beta = b.optJSONObject("beta");
+        int betaVc = beta == null ? 0 : beta.optInt("versionCode", 0);
+        int top = Math.max(stableVc, betaVc);
+        return top * 1000000L + (long) stableVc * 100L + (beta == null ? 1 : 0);
     }
 
     private String skipVersion() {
