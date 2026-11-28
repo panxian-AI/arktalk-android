@@ -110,6 +110,30 @@ public class PeerLink {
     public PeerStat statOf(String id) { return stats.computeIfAbsent(id, k -> new PeerStat()); }
 
     /** 诊断：每个账号的地址列表 + 连接统计，用于判断"绿灰交替"是连不上还是连上就断。 */
+    /** 诊断：地址学习池——每联系人成功过的历史地址（按最近成功时间降序）。 */
+    public JSONObject addrHistory() {
+        J out = new J();
+        for (Map.Entry<String, Map<String, Cand>> en : scores.entrySet()) {
+            List<Object[]> list = new ArrayList<>();
+            for (Map.Entry<String, Cand> ce : en.getValue().entrySet()) {
+                Cand s = ce.getValue();
+                long lastOk; int okN; long rtt;
+                synchronized (s) { lastOk = s.lastOk; okN = s.ok; rtt = s.rtt; }
+                if (okN > 0) list.add(new Object[]{ ce.getKey(), okN, rtt, lastOk });
+            }
+            if (list.isEmpty()) continue;
+            list.sort((a, b) -> Long.compare((Long) b[3], (Long) a[3]));
+            JSONArray arr = new JSONArray();
+            for (Object[] o : list) {
+                J e = new J();
+                e.put("ep", (String) o[0]).put("ok", (int) o[1]).put("rtt", (long) o[2]).put("lastOk", (long) o[3]);
+                arr.put(e);
+            }
+            out.put(en.getKey(), arr);
+        }
+        return out;
+    }
+
     public JSONObject linkStats() {
         J out = new J();
         java.util.Set<String> ids = new java.util.HashSet<>();
@@ -177,10 +201,30 @@ public class PeerLink {
     private volatile WsServer server;
     private volatile boolean stopped = false;
 
+    // ---- 地址学习：持久化地址池（与桌面端 src/p2p.js 对称）----
+    // 内存 scores 重启就丢：换网/重启后历史认知清零。把成功联通过的地址持久化，
+    // 启动时恢复统计并把历史地址并入候选，对方换网后重连更快命中。
+    private volatile String historyPath = "";                 // 持久化文件（dataDir/endpoint-history.json）
+    private final java.util.concurrent.atomic.AtomicBoolean histScheduled = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final int HIST_MAX_PER_ID = 8;             // 每联系人最多记 8 条历史地址
+    private static final long HIST_SAVE_DELAY_MS = 3000;      // 打分后节流落盘延迟
+
+    /** 本机隧道地址（127.x / ::1 / localhost）不进历史池——由穿透机制每轮注入。 */
+    private static boolean isLoopbackEp(String ep) {
+        String s = ep == null ? "" : ep;
+        return s.startsWith("127.") || s.startsWith("::1") || s.startsWith("[::1]") || s.startsWith("localhost:");
+    }
+
     public PeerLink(String selfId, int port, Listener listener) {
         this.selfId = selfId;
         this.port = port;
         this.listener = listener;
+    }
+
+    /** 设置地址学习持久化文件并立即恢复历史（Bridge 创建 link 后调用）。 */
+    public void setHistoryFile(String path) {
+        this.historyPath = path == null ? "" : path;
+        loadHistory();
     }
 
     // ---------- 生命周期 ----------
@@ -212,6 +256,7 @@ public class PeerLink {
         scheduler.shutdownNow();
         for (ScheduledFuture<?> f : retries.values()) f.cancel(false);
         retries.clear();
+        persistHistory();  // 退出前同步落盘（节流任务已被 shutdownNow 取消）
         try { if (server != null) server.stop(0); } catch (Exception ignore) { }
         for (WebSocket ws : new java.util.HashSet<>(peers.values())) {
             try { ws.close(1001, "bye"); } catch (Exception ignore) { }
@@ -581,6 +626,100 @@ public class PeerLink {
     }
 
     // ---------- 地址健康度（借鉴 ICE 的 candidate pair / libp2p 的地址排序） ----------
+
+    // ---- 地址学习：持久化地址池 ----
+
+    /** 启动时恢复历史地址：统计回填 scores，成功过的地址重新并入候选列表。 */
+    private void loadHistory() {
+        if (historyPath.isEmpty()) return;
+        try {
+            String txt = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(historyPath)),
+                java.nio.charset.StandardCharsets.UTF_8);
+            JSONObject root = new JSONObject(txt);
+            JSONObject links = root.optJSONObject("links");
+            if (links == null) return;
+            java.util.Iterator<String> ids = links.keys();
+            int restored = 0;
+            while (ids.hasNext()) {
+                String id = ids.next();
+                org.json.JSONArray arr = links.optJSONArray(id);
+                if (arr == null) continue;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject e = arr.optJSONObject(i);
+                    if (e == null) continue;
+                    String ep = e.optString("ep", "");
+                    if (ep.isEmpty() || isLoopbackEp(ep)) continue;
+                    int okN = e.optInt("ok", 0);
+                    if (okN > 0) {              // 只恢复成功过的（失败统计重启清零，给死地址翻身机会）
+                        Cand s = candOf(id, ep);
+                        synchronized (s) {
+                            s.ok = Math.max(1, okN);
+                            s.rtt = Math.max(1, e.optLong("rtt", 9999));
+                            s.lastOk = e.optLong("lastOk", 0);
+                        }
+                        restored++;
+                    }
+                    // 历史地址并入候选（追加在已有候选之后：联系人配置的地址与隧道优先）
+                    List<String> cur = endpoints.computeIfAbsent(id, k -> new ArrayList<>());
+                    synchronized (cur) { if (!cur.contains(ep)) cur.add(ep); }
+                }
+            }
+            if (restored > 0 && listener != null) listener.log("地址学习：恢复 " + restored + " 条历史地址统计", "info");
+        } catch (Exception e) {
+            // 文件不存在或损坏：静默忽略（首次运行/升级场景）
+        }
+    }
+
+    /** 打分变化后节流落盘（3 秒合并写一次，避免高频拨号写爆磁盘）。 */
+    private void persistSoon() {
+        if (historyPath.isEmpty() || stopped) return;
+        if (!histScheduled.compareAndSet(false, true)) return;
+        scheduler.schedule(() -> {
+            histScheduled.set(false);
+            if (!stopped) persistHistory();
+        }, HIST_SAVE_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /** 把成功过的地址统计写入磁盘（原子写：tmp + rename）。 */
+    private void persistHistory() {
+        if (historyPath.isEmpty()) return;
+        try {
+            JSONObject links = new JSONObject();
+            for (java.util.Map.Entry<String, Map<String, Cand>> en : scores.entrySet()) {
+                String id = en.getKey();
+                List<Object[]> list = new ArrayList<>();
+                for (java.util.Map.Entry<String, Cand> ce : en.getValue().entrySet()) {
+                    Cand s = ce.getValue();
+                    int okN;
+                    long rtt, lastOk;
+                    synchronized (s) { okN = s.ok; rtt = s.rtt; lastOk = s.lastOk; }
+                    if (okN <= 0 || isLoopbackEp(ce.getKey())) continue;
+                    list.add(new Object[]{ ce.getKey(), okN, rtt, lastOk });
+                }
+                if (list.isEmpty()) continue;
+                list.sort((a, b) -> Long.compare((Long) b[3], (Long) a[3])); // lastOk 降序
+                org.json.JSONArray arr = new org.json.JSONArray();
+                for (int i = 0; i < list.size() && i < HIST_MAX_PER_ID; i++) {
+                    Object[] o = list.get(i);
+                    arr.put(new JSONObject().put("ep", (String) o[0]).put("ok", (int) o[1])
+                        .put("rtt", (long) o[2]).put("lastOk", (long) o[3]));
+                }
+                links.put(id, arr);
+            }
+            java.nio.file.Path p = java.nio.file.Paths.get(historyPath);
+            java.nio.file.Files.createDirectories(p.getParent());
+            java.nio.file.Path tmp = java.nio.file.Paths.get(historyPath + ".tmp");
+            java.nio.file.Files.write(tmp, root(links).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.move(tmp, p, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (Throwable ignore) {
+            // 落盘失败不影响连接功能
+        }
+    }
+
+    private JSONObject root(JSONObject links) throws org.json.JSONException {
+        return new JSONObject().put("v", 1).put("savedAt", System.currentTimeMillis()).put("links", links);
+    }
+
     private Cand candOf(String id, String ep) {
         Map<String, Cand> m = scores.computeIfAbsent(id, k -> new ConcurrentHashMap<>());
         return m.computeIfAbsent(ep, k -> new Cand());
@@ -603,6 +742,7 @@ public class PeerLink {
         synchronized (s) {
             s.ok++; s.fail = 0; s.cool = 0; s.rtt = Math.max(1, rtt); s.lastOk = System.currentTimeMillis();
         }
+        persistSoon();  // 地址学习：成功过的地址节流落盘
     }
 
     /** 候选排序：未冷却的排前面 → 成功率高的 → 延迟低的。 */

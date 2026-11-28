@@ -163,6 +163,9 @@ public class Bridge extends NanoWSD {
             }
             @Override public void log(String msg, String level) { listener.log(msg, level); }
         });
+        // 地址学习：持久化地址池（恢复历史成功地址，换网/重启后重连更快）
+        try { link.setHistoryFile(new File(dataDir, "endpoint-history.json").getAbsolutePath()); }
+        catch (Throwable e) { listener.log("地址学习初始化失败：" + e.getMessage(), "warn"); }
         loadOutRegistry();
         scheduler.scheduleWithFixedDelay(this::watchdog, 5, 5, TimeUnit.SECONDS);
     }
@@ -1013,6 +1016,7 @@ public class Bridge extends NanoWSD {
         d.put("lanAddrs", lanAddrs());
         d.put("peers", link.onlineMap());
         d.put("links", link.linkStats());
+        d.put("addrHistory", link.addrHistory());
         // 文件传输现场：下载卡住时看这里（哪块没回来、哪些块在途）
         try {
             org.json.JSONArray act = new org.json.JSONArray();
